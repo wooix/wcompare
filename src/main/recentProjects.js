@@ -27,9 +27,11 @@ function createRecents(filePath) {
 
   function add(p) {
     const abs = path.resolve(p);
-    const items = list().filter((x) => x.path !== abs);
+    const previous = list();
+    const items = previous.filter((x) => x.path !== abs);
     items.unshift({
-      id: crypto.randomUUID(),
+      // 다시 열어도 id는 그대로 둔다 — 렌더러가 들고 있는 최근 항목 id가 순서만 바뀌었다고 죽지 않게.
+      id: previous.find((x) => x.path === abs)?.id || crypto.randomUUID(),
       path: abs,
       name: path.basename(abs, path.extname(abs)),
       openedAt: new Date().toISOString(),
@@ -37,11 +39,27 @@ function createRecents(filePath) {
     return save(items.slice(0, MAX));
   }
 
+  // Preserve IDs and order when an item (or an ancestor folder) moves.
+  function remap(mapPath) {
+    const previous = list();
+    const seen = new Set();
+    const items = [];
+    for (const item of previous) {
+      const next = mapPath(item.path);
+      if (!next || seen.has(next)) continue;
+      seen.add(next);
+      items.push(next === item.path ? item : { ...item, path: next, name: path.parse(next).name });
+    }
+    if (items.length === previous.length && items.every((item, i) => item === previous[i])) return false;
+    save(items);
+    return true;
+  }
+
   const pathOf = (id) => list().find((x) => x.id === id)?.path || null;
   const remove = (id) => save(list().filter((x) => x.id !== id));
   const clear = () => save([]);
 
-  return { list, add, remove, clear, pathOf, MAX };
+  return { list, add, remove, clear, pathOf, remap, MAX };
 }
 
 module.exports = { createRecents, MAX };

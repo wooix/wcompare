@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#202d4c">
+  <title>본문 해석</title>
+  <link rel="stylesheet" href="fonts.css">
+  <link rel="stylesheet" href="manuscript.css">
+  <script src="reading-core.js" defer></script>
+  <script src="reading-tools.js" defer></script>
+  <script src="manuscript.js" defer></script>
+</head>
+<body>
+  <header class="folio-bar">
+    <strong>본문 해석</strong>
+    <button type="button" id="outline-button" aria-haspopup="dialog">목차 <span aria-hidden="true">⌄</span></button>
+    <span id="current-location-label"></span>
+    <div class="font-controls" role="group" aria-label="글자 크기">
+      <button type="button" id="font-down" aria-label="글자 작게" title="글자 작게">−</button>
+      <output id="font-size" aria-label="현재 글자 크기"></output>
+      <button type="button" id="font-up" aria-label="글자 크게" title="글자 크게">+</button>
+    </div>
+    <button type="button" id="tools-button" aria-haspopup="dialog">읽기 도구</button>
+  </header>
+  <main id="reader" aria-busy="true"><p>본문을 여는 중…</p></main>
+  <dialog id="outline" aria-labelledby="outline-title">
+    <header><h2 id="outline-title">논문 목차</h2><button data-close>닫기</button></header>
+    <nav id="toc" aria-label="논문 목차"></nav>
+  </dialog>
+  <dialog id="tools" aria-labelledby="tools-title">
+    <header><h2 id="tools-title">읽기 도구</h2><button data-close>닫기</button></header>
+    <label class="find-label" for="find-text">본문·영어 원문 검색</label>
+    <input id="find-text" type="search" autocomplete="off">
+    <div id="find-results" aria-live="polite"></div>
+    <div class="actions">
+      <button id="original-toggle" aria-pressed="false">영어 원문 함께 보기</button>
+      <button data-panel="terminology">용어 병기 설정</button><button data-panel="highlights">저장한 하이라이트</button>
+      <button id="theme-toggle" aria-pressed="false">어두운 화면</button>
+    </div>
+  </dialog>
+  <dialog id="side-panel" aria-labelledby="panel-title">
+    <header><div><small id="panel-label"></small><h2 id="panel-title"></h2></div><button data-close>닫기</button></header>
+    <div id="panel-content"></div>
+  </dialog>
+  <div id="selection-tools" class="selection-tools" hidden><button id="save-highlight">하이라이트</button><button id="dismiss-selection" aria-label="닫기">×</button></div>
+  <div id="toast" role="status"></div>
+</body>
+</html>

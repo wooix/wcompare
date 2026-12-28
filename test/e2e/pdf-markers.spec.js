@@ -9,20 +9,43 @@ const { makePdf } = require('../helpers/makePdf.js');
 
 const MAIN = path.join(__dirname, '..', '..', 'src', 'main', 'main.js');
 
-// e2e 공통: 렌더러가 localStorage에 남기는 UI 상태(보기 형태 wc-layout, Night, Dict)가
-// spec 사이로 새지 않도록 userData를 이 파일 전용 임시 폴더로 격리한다. 공유 프로필을 쓰면
-// 요약 패널이 열린 채로 시작해 pane 폭이 달라지고, 배율·스크롤을 재는 테스트가 실행 순서에 따라 흔들린다.
-const USER_DATA = fs.mkdtempSync(path.join(os.tmpdir(), 'wc-ud-'));
 const L = '.pdf-pane[data-side=left]';
 const R = '.pdf-pane[data-side=right]';
 
-function writePair(tag) {
-  const a = path.join(os.tmpdir(), `wc-mk-a-${tag}.pdf`);
-  const b = path.join(os.tmpdir(), `wc-mk-b-${tag}.pdf`);
-  fs.writeFileSync(a, makePdf(5, { height: 900 }));
-  fs.writeFileSync(b, makePdf(3, { height: 900 }));
-  return { a, b };
+// 테스트마다 일회용 폴더 하나에 PDF·userData·저장소·작업 폴더를 모두 둔다. 마커는 PDF 내용(바이트)에 묶여
+// 저장소에 남으므로, 같은 내용의 PDF를 쓰는 테스트끼리 저장소를 나눠 쓰면 앞 테스트의 마커가 쌓여 보인다.
+// userData도 함께 격리해 렌더러가 localStorage에 남기는 UI 상태(보기 형태, Night, Dict)가 새지 않게 한다.
+let current = null;
+
+async function launch(...pdfs) {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'wc-mk-')));
+  current = { root, app: null };
+  const dir = name => {
+    const target = path.join(root, name);
+    fs.mkdirSync(target);
+    return target;
+  };
+  const files = pdfs.map((bytes, i) => {
+    const file = path.join(root, `doc-${i}.pdf`);
+    fs.writeFileSync(file, bytes);
+    return file;
+  });
+  const app = current.app = await electron.launch({
+    args: [MAIN, `--user-data-dir=${dir('profile')}`, ...files],
+    env: { ...process.env, WCOMPARE_STORAGE_DIR: dir('local'), WCOMPARE_WORKSPACE_DIR: dir('workspace'),
+      WCOMPARE_CONTROL_SOCKET: path.join(root, 'ipc.sock') },
+  });
+  return { app, win: await app.firstWindow() };
 }
+
+test.afterEach(async () => {
+  const { root, app } = current || {};
+  current = null;
+  await app?.close().catch(() => {});
+  if (root) fs.rmSync(root, { recursive: true, force: true });
+});
+
+const pair = () => [makePdf(5, { height: 900 }), makePdf(3, { height: 900 })];
 
 // 1쪽의 "Page 1" 텍스트를 선택한다 (textLayer의 선택은 평범한 DOM Selection)
 const selectFirstSpan = (win, pane) => win.evaluate((sel) => {
@@ -39,9 +62,7 @@ const mark = (win, kind) => win.evaluate((k) => window.dispatchEvent(new Keyboar
 })), kind === 'highlight' ? 'H' : 'U');
 
 test('드래그 선택 후 형광펜/밑줄 마커가 생긴다', async () => {
-  const { a, b } = writePair('add' + Date.now());
-  const app = await electron.launch({ args: [MAIN, `--user-data-dir=${USER_DATA}`, a, b] });
-  const win = await app.firstWindow();
+  const { app, win } = await launch(...pair());
   await win.waitForSelector(`${L} .textLayer span`, { timeout: 20000 });
 
   await selectFirstSpan(win, L);
@@ -87,16 +108,12 @@ test('드래그 선택 후 형광펜/밑줄 마커가 생긴다', async () => {
   await expect(win.locator(`${R} .wc-mark`)).toHaveCount(0);
 
   await app.close();
-  fs.rmSync(a, { force: true }); fs.rmSync(b, { force: true });
 });
 
 test('여러 줄 선택: 줄당 사각형 하나로 합쳐 겹치지 않는다', async () => {
   // getClientRects()는 한 줄마다 거의 같은 사각형을 2개씩 준다 → 그대로 그리면
   // 형광펜이 진해지고 밑줄이 굵어진다. 저장 전에 줄당 하나로 합쳐야 한다.
-  const a = path.join(os.tmpdir(), `wc-mk-ml-${Date.now()}.pdf`);
-  fs.writeFileSync(a, makePdf(1, { height: 900, lines: 6, lineStep: 16 })); // 선택 line box보다 촘촘한 행간
-  const app = await electron.launch({ args: [MAIN, `--user-data-dir=${USER_DATA}`, a] });
-  const win = await app.firstWindow();
+  const { app, win } = await launch(makePdf(1, { height: 900, lines: 6, lineStep: 16 })); // 선택 line box보다 촘촘한 행간
   await win.waitForSelector(`${L} .textLayer span`, { timeout: 20000 });
 
   // 페이지의 모든 줄을 한 번에 선택
@@ -122,13 +139,10 @@ test('여러 줄 선택: 줄당 사각형 하나로 합쳐 겹치지 않는다',
   expect(geo.overlaps).toBe(0);                // 세로로 겹치는 사각형이 없다
 
   await app.close();
-  fs.rmSync(a, { force: true });
 });
 
 test('마커는 페이지 안의 상대 위치로 저장된다 (줌해도 비율 유지)', async () => {
-  const { a, b } = writePair('geo' + Date.now());
-  const app = await electron.launch({ args: [MAIN, `--user-data-dir=${USER_DATA}`, a, b] });
-  const win = await app.firstWindow();
+  const { app, win } = await launch(...pair());
   await win.waitForSelector(`${L} .textLayer span`, { timeout: 20000 });
 
   await selectFirstSpan(win, L);
@@ -158,13 +172,10 @@ test('마커는 페이지 안의 상대 위치로 저장된다 (줌해도 비율
   expect(after.y).toBeCloseTo(before.y, 2);
 
   await app.close();
-  fs.rmSync(a, { force: true }); fs.rmSync(b, { force: true });
 });
 
 test('Switch 하면 마커가 문서를 따라 반대편으로 간다', async () => {
-  const { a, b } = writePair('sw' + Date.now());
-  const app = await electron.launch({ args: [MAIN, `--user-data-dir=${USER_DATA}`, a, b] });
-  const win = await app.firstWindow();
+  const { app, win } = await launch(...pair());
   await win.waitForSelector(`${R} .textLayer span`, { timeout: 20000 });
 
   await selectFirstSpan(win, L);
@@ -178,13 +189,10 @@ test('Switch 하면 마커가 문서를 따라 반대편으로 간다', async ()
   await expect(win.locator(`${L} .wc-mark`)).toHaveCount(0);
 
   await app.close();
-  fs.rmSync(a, { force: true }); fs.rmSync(b, { force: true });
 });
 
 test('마커는 텍스트 선택과 링크 클릭을 가로막지 않는다', async () => {
-  const { a, b } = writePair('pe' + Date.now());
-  const app = await electron.launch({ args: [MAIN, `--user-data-dir=${USER_DATA}`, a, b] });
-  const win = await app.firstWindow();
+  const { app, win } = await launch(...pair());
   await win.waitForSelector(`${L} .textLayer span`, { timeout: 20000 });
 
   await selectFirstSpan(win, L);
@@ -197,5 +205,4 @@ test('마커는 텍스트 선택과 링크 클릭을 가로막지 않는다', as
   expect(events).toBe('none'); // 오버레이가 마우스를 먹으면 드래그 선택이 죽는다
 
   await app.close();
-  fs.rmSync(a, { force: true }); fs.rmSync(b, { force: true });
 });

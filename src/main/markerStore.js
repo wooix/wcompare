@@ -32,8 +32,12 @@ function filePathFor(dir, absPath) {
 
 // 로드: 파일 없음·JSON 손상·형식 불일치는 모두 빈 배열로(열기 흐름을 절대 막지 않는다).
 function load(dir, absPath) {
+  return loadFile(filePathFor(dir, absPath));
+}
+
+function loadFile(file) {
   try {
-    const raw = JSON.parse(fs.readFileSync(filePathFor(dir, absPath), 'utf8'));
+    const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
     return sanitizeMarkers(raw?.markers);
   } catch {
     return [];
@@ -43,10 +47,13 @@ function load(dir, absPath) {
 // 저장: 정화 후 마커가 하나도 없으면 파일을 지운다(빈 파일이 쌓이지 않게 = 정리).
 // 있으면 tmp+rename으로 원자적으로 기록한다.
 function save(dir, absPath, markers) {
+  return saveFile(filePathFor(dir, absPath), absPath, markers);
+}
+
+function saveFile(file, absPath, markers) {
   const clean = sanitizeMarkers(markers);
-  if (!clean.length) { remove(dir, absPath); return { count: 0, deleted: true }; }
-  fs.mkdirSync(dir, { recursive: true });
-  const file = filePathFor(dir, absPath);
+  if (!clean.length) { fs.rmSync(file, { force: true }); return { count: 0, deleted: true }; }
+  fs.mkdirSync(path.dirname(file), { recursive: true });
   const text = `${JSON.stringify({
     format: FORMAT,
     version: VERSION,
@@ -64,4 +71,4 @@ function remove(dir, absPath) {
   try { fs.unlinkSync(filePathFor(dir, absPath)); } catch { /* 이미 없음 */ }
 }
 
-module.exports = { fileNameFor, filePathFor, load, save, remove, FORMAT, VERSION };
+module.exports = { fileNameFor, filePathFor, load, save, loadFile, saveFile, remove, FORMAT, VERSION };

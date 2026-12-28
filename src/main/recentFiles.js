@@ -36,4 +36,6 @@ function openRecent(win, id) {
   win?.webContents.send('menu:open-recent-file', allowPath(p));
 }
 
-module.exports = { list, clear, record, openRecent, setOnChange };
+function remap(mapPath) { if (store().remap(mapPath)) onChange(); }
+
+module.exports = { remap, list, clear, record, openRecent, setOnChange };

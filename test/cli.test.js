@@ -3,7 +3,7 @@ const assert = require('node:assert');
 const os = require('node:os');
 const path = require('node:path');
 const fs = require('node:fs');
-const { parsePair } = require('../src/main/cli.js');
+const { parsePair, isMcpBridgeLaunch } = require('../src/main/cli.js');
 
 const f1 = path.join(os.tmpdir(), 'wc-cli-1-' + Date.now() + '.txt');
 const f2 = path.join(os.tmpdir(), 'wc-cli-2-' + Date.now() + '.txt');
@@ -38,4 +38,12 @@ test('존재하지 않는 경로는 무시', () => {
   const r = parsePair(['electron', '.', '/no/such/file', f1], false);
   assert.equal(r.left, f1);
   assert.equal(r.right, null);
+});
+
+test('잘못 실행한 번들 MCP만 차단하고 같은 이름의 사용자 파일은 허용', () => {
+  const appPath = '/Applications/wcompare.app/Contents/Resources/app';
+  const bridge = path.join(appPath, 'dist', 'mcp', 'server.cjs');
+  assert.equal(isMcpBridgeLaunch(['wcompare', '--user-data-dir=/tmp/test', bridge], appPath), true);
+  assert.equal(isMcpBridgeLaunch(['wcompare', '/tmp/server.cjs'], appPath), false);
+  assert.equal(isMcpBridgeLaunch(['wcompare'], appPath), false);
 });

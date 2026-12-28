@@ -16,7 +16,7 @@ test('Codex gets the complete PDF and explicit model, bypassing even a broken tr
   const result=await translate(s.input,{output:s.output,env:s.env,translateSettings:{engine:'codex'}}).promise;
   const log=JSON.parse(fs.readFileSync(s.env.LOG));
   assert.ok(log.args.includes('gpt-6-astra'));assert.ok(log.args.includes('model_reasoning_effort="low"'));assert.ok(log.args.includes('workspace-write'));
-  assert.ok(log.prompt.includes('원본과 동일한 형태'));assert.equal(log.source,fs.readFileSync(s.input).toString('base64'));
+  assert.ok(log.prompt.includes('원본과 동일한 형태'));assert.ok(log.prompt.includes('typography.json'));assert.equal(log.source,fs.readFileSync(s.input).toString('base64'));
   assert.equal(result.output,s.output);assert.equal(result.partial,false);assert.ok(!fs.existsSync(log.cwd));
   assert.deepEqual(fs.readFileSync(s.output),Buffer.from(s.env.RESULT,'base64'));
  }finally{fs.rmSync(s.dir,{recursive:true,force:true});}

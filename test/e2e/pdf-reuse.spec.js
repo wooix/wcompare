@@ -60,7 +60,12 @@ async function launch(tag) {
   const countFile = path.join(dir, 'runs.txt');
   const app = await electron.launch({
     args: [MAIN, `--user-data-dir=${path.join(dir, 'userData')}`],
-    env: { ...process.env, WCOMPARE_TRANSPAPER: stubTranspaper(dir, countFile) },
+    env: {
+      ...process.env,
+      WCOMPARE_TRANSPAPER: stubTranspaper(dir, countFile),
+      // 테스트마다 워크스페이스를 격리한다 — 공유하면 내용이 같은 PDF의 번역본·비교 복원이 다음 테스트로 샌다.
+      WCOMPARE_WORKSPACE_DIR: path.join(dir, 'workspace'),
+    },
   });
   const win = await app.firstWindow();
   await win.waitForSelector('#toolbar', { timeout: 20000 });

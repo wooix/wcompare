@@ -3,6 +3,7 @@ const { spawn } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { isPdfEngine } = require('./localModel');
 
 // Finder에서 띄운 .app은 셸을 거치지 않아 PATH가 /usr/bin:/bin:/usr/sbin:/sbin 뿐이다.
 // transpaper는 내부에서 agy/claude CLI를 다시 spawn하므로 사용자 bin 디렉터리를 직접 얹어준다.
@@ -138,6 +139,10 @@ function buildTranslateArgs(input, outPath, translateSettings = {}) {
  */
 function translate(input, { onProgress, output, env = process.env, translateSettings } = {}) {
   if (translateSettings?.engine === 'codex') return require('./codexPdf').translatePdf(input, { onProgress, output, env, translateSettings });
+  if (isPdfEngine(translateSettings?.engine)) {
+    return require('./localPdf').translateLocalPdf(input, { output: output || outputPathFor(input),
+      onProgress, backend: translateSettings.engine });
+  }
   const bin = resolveBin(env);
   if (!bin) return { promise: Promise.reject(new Error(NOT_FOUND_HINT)), cancel() {}, output: null };
 

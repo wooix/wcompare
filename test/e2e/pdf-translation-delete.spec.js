@@ -7,6 +7,7 @@ const { test, expect, _electron: electron } = require('@playwright/test');
 const path = require('node:path');
 const os = require('node:os');
 const fs = require('node:fs');
+const crypto = require('node:crypto');
 const { makePdf } = require('../helpers/makePdf.js');
 
 const MAIN = path.join(__dirname, '..', '..', 'src', 'main', 'main.js');
@@ -37,14 +38,25 @@ function setup(tag, confirm) {
   const base = `paper-${tag}-${Date.now()}`;
   const src = path.join(dir, `${base}.pdf`);
   fs.writeFileSync(src, makePdf(3, { height: 900 }));
+  const hash = crypto.createHash('sha256').update(fs.readFileSync(src)).digest('hex');
+  const storage = path.join(dir, 'storage');
   return {
     dir,
     src,
-    ko: path.join(dir, `${base}.ko.pdf`),
+    // 번역본은 작업 폴더의 프로젝트 폴더(<이름>.wcproj/stash/<해시>/translation)에 있다.
+    // 같은 논문의 프로젝트 폴더가 여럿일 수 있어 실제로 있는 파일을 모두 돌려준다.
+    ko: () => {
+      let names = [];
+      try { names = fs.readdirSync(storage); } catch { /* 작업 폴더가 아직 없다 */ }
+      return names.filter(name => name.endsWith('.wcproj'))
+        .map(name => path.join(storage, name, 'stash', hash, 'translation', `${base}.ko.pdf`))
+        .filter(file => fs.existsSync(file));
+    },
     userData: path.join(dir, 'userData'),
     storageDir: path.join(dir, 'storage'),
     env: {
       ...process.env,
+      WCOMPARE_WORKSPACE_DIR: path.join(dir, 'storage'),
       WCOMPARE_TRANSPAPER: stubTranspaper(dir),
       WCOMPARE_TEST_CONFIRM: confirm,
       WCOMPARE_TEST_TRASH: 'rm',
@@ -57,7 +69,7 @@ function setup(tag, confirm) {
 const setStorage = (app, d) => app.evaluate((_electron, dir) => {
   const cache = process.mainModule.require('module')._cache;
   const key = Object.keys(cache).find((k) => k.replace(/\\/g, '/').endsWith('/src/main/settings.js'));
-  cache[key].exports.set({ storageDir: dir, translate: { engine: 'agy' } });
+  cache[key].exports.set({ workspaceDir: dir, translate: { engine: 'agy' } });
 }, d);
 
 test('번역본이 없으면 비활성 → 번역하면 활성 → 취소하면 파일이 남는다', async () => {
@@ -72,14 +84,15 @@ test('번역본이 없으면 비활성 → 번역하면 활성 → 취소하면 
 
   await win.click('#btn-translate');
   await win.waitForSelector(`${rightC} canvas`, { timeout: 20000 });
-  expect(fs.existsSync(s.ko)).toBe(true);
+  const made = s.ko();
+  expect(made).not.toHaveLength(0);
   // 번역본이 생겼으니 버튼이 열린다
   await expect(win.locator(DEL)).toBeEnabled({ timeout: 10000 });
 
   // 확인 모달에서 취소 → 아무것도 지워지지 않고, 번역본은 그대로 열려 있다
   await win.click(DEL);
   await expect(win.locator(DEL)).toBeEnabled();
-  expect(fs.existsSync(s.ko)).toBe(true);
+  expect(s.ko()).toEqual(made);
   await expect(win.locator(`${rightC} canvas`)).not.toHaveCount(0);
 
   await app.close();
@@ -96,11 +109,12 @@ test('삭제를 확인하면 파일이 사라지고, 열려 있던 번역본 pan
   await win.click('#btn-translate');
   await win.waitForSelector(`${rightC} canvas`, { timeout: 20000 });
   await expect(win.locator(DEL)).toBeEnabled({ timeout: 10000 });
+  expect(s.ko()).not.toHaveLength(0); // 지울 번역본이 프로젝트 폴더에 실제로 있다
 
   await win.click(DEL);
 
   // 파일이 사라진다
-  await expect.poll(() => fs.existsSync(s.ko), { timeout: 10000 }).toBe(false);
+  await expect.poll(() => s.ko(), { timeout: 10000 }).toEqual([]);
   // 없는 파일을 계속 보여줄 수는 없다 — 번역본이 있던 pane이 닫힌다
   await expect(win.locator(`${rightC} canvas`)).toHaveCount(0, { timeout: 10000 });
   // 원본은 그대로 남아 있다 (삭제 대상은 유도된 .ko.pdf 하나뿐이다)

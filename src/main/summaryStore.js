@@ -73,10 +73,14 @@ function sanitizeMeta(raw) {
 
 // 로드: 파일 없음·JSON 손상·format/version 불일치는 모두 빈 값으로(열기 흐름을 절대 막지 않는다).
 function load(dir, absPath) {
+  return loadFile(filePathFor(dir, absPath));
+}
+
+function loadFile(file) {
   const empty = { parts: sanitizeParts(null), meta: null };
   let raw;
   try {
-    raw = JSON.parse(fs.readFileSync(filePathFor(dir, absPath), 'utf8'));
+    raw = JSON.parse(fs.readFileSync(file, 'utf8'));
   } catch {
     return empty;
   }
@@ -93,13 +97,16 @@ function load(dir, absPath) {
 // 저장: 정화 후 세 파트가 전부 비면 파일을 지운다(빈 파일이 쌓이지 않게 = 정리, markerStore와 동일 정책).
 // 있으면 넘어온 parts를 그대로(병합 없이) tmp+rename으로 원자 기록한다.
 function save(dir, absPath, parts, meta) {
+  return saveFile(filePathFor(dir, absPath), absPath, parts, meta);
+}
+
+function saveFile(file, absPath, parts, meta) {
   const clean = sanitizeParts(parts);
   if (!clean.overview && !clean.narrative && !clean.sections && !clean.flow) {
-    remove(dir, absPath);
+    fs.rmSync(file, { force: true });
     return { saved: false, parts: clean };
   }
-  fs.mkdirSync(dir, { recursive: true });
-  const file = filePathFor(dir, absPath);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
   const text = `${JSON.stringify({
     format: FORMAT,
     version: VERSION,
@@ -108,7 +115,7 @@ function save(dir, absPath, parts, meta) {
     parts: clean,
     meta: sanitizeMeta(meta),
   }, null, 2)}\n`;
-  const tmp = `${file}.tmp`;
+  const tmp = `${file}.${crypto.randomUUID()}.tmp`;
   fs.writeFileSync(tmp, text);
   fs.renameSync(tmp, file); // 같은 볼륨 → 원자적
   return { saved: true, parts: clean };
@@ -119,5 +126,5 @@ function remove(dir, absPath) {
 }
 
 module.exports = {
-  fileNameFor, filePathFor, sanitizeParts, load, save, remove, FORMAT, VERSION, KINDS, MAX_PART_CHARS,
+  fileNameFor, filePathFor, sanitizeParts, load, save, loadFile, saveFile, remove, FORMAT, VERSION, KINDS, MAX_PART_CHARS,
 };

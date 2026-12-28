@@ -266,11 +266,11 @@ def verify_lock():
     return lock["version"]
 
 
-def make_offline(output):
+def make_offline(output, css_names=None, script_names=None):
     files = {path.name: json.loads(path.read_text()) for path in output.glob("*.json") if not path.name.startswith(".")}
     files.update({"chapters/" + path.name: path.read_text() for path in (output / "chapters").glob("*.html")})
-    css_names = ["fonts.css", "design-tokens.css", "styles.css", "reading-tools.css"]
-    script_names = ["reading-core.js", "reading-tools.js", "reading-position.js", "app.js"]
+    css_names = css_names or ["fonts.css", "design-tokens.css", "styles.css", "reading-tools.css"]
+    script_names = script_names or ["reading-core.js", "reading-tools.js", "reading-position.js", "app.js"]
     css = "\n".join((output / name).read_text() for name in css_names)
     scripts = "\n".join((output / name).read_text() for name in script_names)
     payload = json.dumps(files, ensure_ascii=False, separators=(",", ":"))

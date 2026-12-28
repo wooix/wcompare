@@ -2,22 +2,23 @@
 const { app, ipcMain, dialog, BrowserWindow, Menu, clipboard, net, shell } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
+const { randomUUID } = require('node:crypto');
 const { spawn } = require('node:child_process');
 const { readFile, writeFile, readBytes } = require('./fileService.js');
 const { lint } = require('./lint/lintService.js');
 const {
-  translate, outputPathFor, translationCandidates, resolveAgyBin, envWithPath, parseModelList,
+  translate, translationCandidates, resolveAgyBin, envWithPath, parseModelList,
 } = require('./transpaper.js');
 const { allowed, openedPdfs, normalize, allowPath } = require('./allowlist.js');
 const { downloadPdf } = require('./pdfDownload.js');
 const { summarize, KINDS: SUMMARY_KINDS, PROMPT_DEFAULTS, MAX_PROMPT_PART_CHARS } = require('./paperSummary.js');
-const summaryStore = require('./summaryStore.js');
 const memoFiles = require('./memoFiles.js');
 const { translateMemo } = require('./memoTranslate.js');
 const {
   buildExportMarkdown, defaultExportFileName, sanitizeExportFileName, MAX_EXPORT_CHARS,
 } = require('./summaryExport.js');
-const { triggerShortcutDict } = require('./shortcutDict.js');
+const studyExport = require('./studyExport.js');
+const { lookupInDictionary } = require('./shortcutDict.js');
 const markerStore = require('./markerStore.js');
 const project = require('./project.js');
 const recentFiles = require('./recentFiles.js');
@@ -26,8 +27,23 @@ const settings = require('./settings.js');
 const { createTranslationJobs } = require('./translationJobs.js');
 const { getPdfHandler, setPdfHandler } = require('./defaultApp.js');
 const paperExplanation = require('./paperExplanation');
+const explanationPrompts = require('./explanationPrompts');
+const paperProjects = require('./paperProjects');
+const pdfLinks = require('./pdfTranslationLinks');
+const localModel = require('./localModel');
+const workspaceNotes = require('./workspaceNotes').createWorkspaceNotes(paperProjects);
+const workspace = require('./workspace.js');
+const projectFolders = require('./projectFolders.js');
+const { PIPELINE_VERSION: LOCAL_PDF_PIPELINE } = require('./localPdf');
+const documentFormats = require('./documentFormats.js');
+const { documentType, viewExtensions } = require('../shared/documentTypes.js');
+const openTranslations = new Map();
+const sentenceSync = require('./sentenceSync');
 const { exposeReader } = require('./explanationProtocol');
 const explanationJobs = new Map();
+const windowPapers = new Map();
+const windowPdfPaths = new Map();
+const openedPaperKeys = new Set();
 
 // 형광펜 팔레트. 렌더러 pdfMarkers의 기본 노랑과 같은 투명도(0.45) 계열.
 const HIGHLIGHT_COLORS = [
@@ -44,9 +60,217 @@ const jobs = createTranslationJobs();
 const summaryJobs = createTranslationJobs();
 const memoJobs = createTranslationJobs(); // 메모 번역 — 창당 1개, 취소 가능
 
+// 논문 자료는 작업 폴더의 stash/<해시>에 있고, storageDir는 이 기기의 로컬 캐시로만 넘긴다.
+// 생성(번역·요약·설명·문장 대응)이 진행 중인 논문(sourceHash → 건수). 이런 논문의 보관 자료는 삭제하지 않는다.
+// 키는 논문 폴더(paper.root)다 — 같은 해시라도 프로젝트 폴더마다 따로 센다.
+const busyPapers = new Map();
+function holdPaper(paper) {
+  const key = normalize(paper.root);
+  busyPapers.set(key, (busyPapers.get(key) || 0) + 1);
+  let held = true;
+  return () => {
+    if (!held) return;
+    held = false;
+    const count = busyPapers.get(key) - 1;
+    if (count > 0) busyPapers.set(key, count); else busyPapers.delete(key);
+  };
+}
+// 휴지통으로 옮기는 동안의 논문(sourceHash)과 그 논문으로 열려 있던 PDF 경로.
+// paperFor가 여기서 막지 않으면 자동 저장이 지우는 중인 stash를 다시 만든다.
+// 지우는 중인 항목(폴더·프로젝트 폴더)의 절대경로도 담는다 — 그 아래 경로는 모두 막힌다.
+const deletingPapers = new Set();
+const isDeleting = file => deletingPapers.has(file)
+  || [...deletingPapers].some(item => path.isAbsolute(item) && file.startsWith(item + path.sep));
+// 이 경로(또는 그 아래)의 논문으로 번역·요약·설명·채팅이 진행 중인가.
+function busyUnder(abs) {
+  const base = normalize(abs);
+  return [...busyPapers.keys()].some(root => root === base || root.startsWith(base + path.sep));
+}
+function assertIdle(abs) {
+  if (busyUnder(abs)) {
+    throw new Error('번역·요약·설명·채팅이 진행 중인 프로젝트는 옮기거나 이름을 바꿀 수 없습니다. 작업을 끝내거나 취소한 뒤 다시 시도해 주세요.');
+  }
+}
+
+// ===== 프로젝트 폴더(<이름>.wcproj/) =====
+// 프로젝트 폴더를 옮기거나 이름을 바꾸면 렌더러는 한동안 옛 절대경로를 보낸다. 옛 경로 → 지금 경로.
+const movedPaths = new Map();
+// 이 세션에서 연 PDF의 지금 경로. 아니면 null.
+function openedPdf(rawPath) {
+  if (typeof rawPath !== 'string' || !rawPath) return null;
+  let p = normalize(rawPath);
+  if (!openedPdfs.has(p)) p = movedPaths.get(p) ?? movedPaths.get(path.resolve(rawPath));
+  return p && openedPdfs.has(p) ? p : null;
+}
+// 프로젝트 저장·묶음 내보내기가 렌더러의 옛 PDF 경로를 지금 경로로 바꿔 쓴다(자격은 project.js가 다시 확인한다).
+project.setPathResolver?.(openedPdf);
+// 경로가 속한 프로젝트 폴더(바깥 .wcproj 폴더). 공유 stash·작업 폴더 밖이면 null.
+function folderOf(file) {
+  try { return projectFolders.containing(paperProjects.workspaceRoot(settings.get().workspaceDir), file) || null; }
+  catch { return null; }
+}
+// 프로젝트 폴더 안의 논문 열쇠. 렌더러에는 뜻 없는 토큰만 주고, 창·프로젝트·논문은 여기서 기억한다.
+const paperTokens = new Map(); // token → { wcId, visible: 렌더러가 아는 프로젝트 경로, hash, root: 지금의 논문 폴더 }
+function tokenFor(wcId, visible, paper) {
+  const hash = paper.data.sourceHash;
+  const root = normalize(paper.root);
+  for (const [token, entry] of paperTokens) {
+    if (entry.wcId === wcId && entry.hash === hash && (entry.visible === visible || entry.root === root)) {
+      entry.root = root;
+      entry.visible = visible; // 방금 project.js가 돌려준 경로가 가장 확실한 표식이다
+      return token;
+    }
+  }
+  const token = `paper-${randomUUID()}`;
+  paperTokens.set(token, { wcId, visible, hash, root });
+  return token;
+}
+// 열 때 받은 경로에 해당하는, 이 프로젝트 폴더만의 논문. 폴더 밖이거나 링크를 거치면 null(공유 보관 자료로 남는다).
+function privatePaperIn(outer, file) {
+  try {
+    if (!projectFolders.isFolder(outer)) return null;
+    const root = paperProjects.workspaceRoot(settings.get().workspaceDir);
+    const paper = projectFolders.paper(root, outer, file);
+    if (!paper) return null;
+    const stored = paperProjects.storedPath(paper);
+    const owner = projectFolders.containing(root, fs.realpathSync.native(stored));
+    if (!fs.lstatSync(stored).isFile() || !owner || normalize(owner) !== normalize(outer)) {
+      throw new Error('프로젝트 폴더 밖의 문서입니다.');
+    }
+    return paper;
+  } catch (error) {
+    console.warn('프로젝트 폴더의 논문을 준비하지 못했습니다:', error.message);
+    return null;
+  }
+}
+// 토큰 → 지금 읽고 써도 되는 논문. 매번 project.stateFile로 이 창이 연 프로젝트인지(옮겼으면 지금 위치),
+// 안쪽 project.wcproj가 있는지, 논문 폴더가 링크 없는 실제 폴더인지 다시 확인한다.
+function privatePaper(wcId, key) {
+  const entry = typeof key === 'string' ? paperTokens.get(key) : null;
+  if (!entry || entry.wcId !== wcId) throw new Error('이 창에서 연 논문이 아닙니다.');
+  let dir;
+  try {
+    const root = paperProjects.workspaceRoot(settings.get().workspaceDir);
+    const file = typeof project.stateFile === 'function' ? project.stateFile(wcId, entry.visible) : null;
+    const outer = file && (projectFolders.containing(root, file) || (projectFolders.isFolder(file) ? file : null));
+    if (!outer || !projectFolders.isFolder(outer) || !fs.lstatSync(projectFolders.manifest(outer)).isFile()) throw new Error('missing');
+    dir = path.join(fs.realpathSync.native(outer), 'stash', entry.hash);
+    if (!fs.lstatSync(dir).isDirectory() || fs.realpathSync.native(dir) !== dir) throw new Error('link');
+  } catch { throw new Error('프로젝트 폴더를 찾을 수 없습니다. 프로젝트를 다시 열어 주세요.'); }
+  if (isDeleting(dir)) throw new Error('삭제 중인 논문입니다.');
+  const paper = paperProjects.read(dir);
+  if (!paper || paper.data.sourceHash !== entry.hash) throw new Error('논문 프로젝트를 찾을 수 없습니다.');
+  entry.root = dir;
+  return paper;
+}
+// 채팅은 프로젝트 폴더 안에서만 돈다(작업 디렉터리는 backend가 이 논문에서 정한다 — 렌더러 경로는 쓰지 않는다).
+function chatPaper(wcId, key) {
+  if (!paperTokens.has(key)) throw new Error('채팅은 작업 폴더의 프로젝트 폴더(.wcproj)로 연 논문에서만 사용할 수 있습니다.');
+  return privatePaper(wcId, key);
+}
+function chatPayload(raw) {
+  const int = value => (Number.isSafeInteger(value) && value > 0 ? value : undefined);
+  let budget = 1500000;
+  const pageTexts = (Array.isArray(raw?.pageTexts) ? raw.pageTexts.slice(0, 2000) : []).map(value => {
+    const text = typeof value === 'string' ? value.slice(0, Math.min(40000, budget)) : '';
+    budget -= text.length;
+    return text;
+  });
+  return { text: typeof raw?.text === 'string' ? raw.text.slice(0, 20000) : '', page: int(raw?.page),
+    pageCount: int(raw?.pageCount), pageTexts, review: raw?.review === true };
+}
+let chat = null; // registerIpc에서 만든다
+
+function paperFor(input) {
+  if (isDeleting(input)) throw new Error('삭제 중인 논문입니다.');
+  const { workspaceDir, storageDir } = settings.get();
+  // 프로젝트 폴더 안의 경로는 paperProjects.ensure가 그 폴더의 논문으로 돌려준다.
+  const paper = paperProjects.ensure(workspaceDir, input, storageDir);
+  allowPath(paper.source);
+  return paper;
+}
+
+// 처음 여는 원문 PDF는 공유 stash에 사본을 남기지 않는다: 작업 폴더의 숨김 임시 폴더에 논문을 만들어
+// 프로젝트 폴더의 씨앗으로만 쓰고 곧 치운다. 예전 공유 기록이 있거나 준비에 실패하면 null(예전 방식으로 연다).
+function stagedPaper(input) {
+  if (isDeleting(input)) return null;
+  let base = null;
+  try {
+    const { workspaceDir, storageDir } = settings.get();
+    const root = paperProjects.workspaceRoot(workspaceDir);
+    if (!paperProjects.unrecorded(root, input)) return null;
+    base = fs.mkdtempSync(path.join(root, '.wcompare-open-'));
+    return { base, paper: paperProjects.ensureIn(base, input, storageDir) };
+  } catch (error) {
+    console.warn('임시 논문 자료를 준비하지 못했습니다:', error.message);
+    discardStaged(base);
+    return null;
+  }
+}
+// stagedPaper가 방금 만든 임시 폴더만 지운다.
+function discardStaged(base) {
+  if (!base || !path.basename(base).startsWith('.wcompare-open-')) return;
+  try { fs.rmSync(base, { recursive: true, force: true }); } catch (error) { console.warn(error.message); }
+}
+
+// 이 창에 보이는 .wcproj. 작업 폴더가 오프라인·읽기 전용이어도 PDF는 열려야 하므로 실패는 null이다.
+function visibleProjectFor(wcId, paper, opened, options) {
+  try { return project.visibleFor(wcId, paper, opened, options); }
+  catch (error) {
+    console.warn('작업 폴더 프로젝트를 준비하지 못했습니다:', error.message);
+    return null;
+  }
+}
+
 function readWithPath(p) {
   const meta = readFile(p);
   return { path: p, ext: path.basename(p), ...meta };
+}
+
+// ===== PDF가 아닌 원본(PowerPoint 등) =====
+// 화면·보관·번역 결과의 기준은 언제나 PDF(paper.source / paper.translation)다. 원본 형식 파일은 논문 폴더
+// 안에만 있고(original/<이름>.pptx, translation/<이름>.ko.pptx), 렌더러에는 경로를 주지 않는다.
+// documentFormats가 알려 준 경로는 그 논문 폴더의 제자리인지 여기서 다시 확인한 뒤에만 쓴다(삭제·재사용 판정에 쓰이므로).
+// 일반 PDF 논문이거나 정보가 온전하지 않으면 null — 그때는 예전 PDF 흐름 그대로다.
+function nativeFormat(paper) {
+  let meta = null;
+  try { meta = documentFormats.metadata(paper); }
+  catch (error) { console.warn('문서 형식 정보를 읽지 못했습니다:', error.message); }
+  if (!meta || typeof meta.type !== 'string' || meta.type === 'pdf') return null;
+  const placed = (file, folder) => typeof file === 'string' && path.isAbsolute(file) && !/\.pdf$/i.test(file)
+    && path.dirname(path.resolve(file)) === path.resolve(paper.root, folder);
+  return placed(meta.source, 'original') && placed(meta.translation, 'translation') ? meta : null;
+}
+// 렌더러에 주는 형식 정보: 종류·원래 파일 이름·발표자 노트(1부터 세는 쪽 번호 → 글)와, 있으면 숨긴 슬라이드 번호(hidden)뿐이다.
+// 번역본을 열 때는 번역과 함께 보관한 노트를 주고, 그것이 없으면 원본 노트를 준다.
+function formatInfo(paper) {
+  const meta = paper ? nativeFormat(paper) : null;
+  if (!meta) return null;
+  const pageNotes = (raw) => {
+    const notes = {};
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+      for (const [page, text] of Object.entries(raw)) {
+        if (/^[1-9]\d{0,5}$/.test(page) && typeof text === 'string' && text) notes[page] = text;
+      }
+    }
+    return notes;
+  };
+  const translated = paper.document === 'translation' ? pageNotes(meta.translated?.notes) : {};
+  const notes = Object.keys(translated).length ? translated : pageNotes(meta.notes);
+  const hidden = Array.isArray(meta.hidden)
+    ? [...new Set(meta.hidden.filter(page => Number.isInteger(page) && page >= 1))].sort((a, b) => a - b) : [];
+  const name = typeof meta.name === 'string' && meta.name ? meta.name : meta.source;
+  return { type: meta.type, name: path.basename(name), notes, ...(hidden.length && { hidden }) };
+}
+// lstat 기준의 실제 파일인가(심볼릭 링크는 아니다 — existingTranslations와 같은 이유).
+const isPlainFile = (file) => { try { return fs.lstatSync(file).isFile(); } catch { return false; } };
+// 번역 PDF와 짝을 이루는 원본 형식 번역본(<이름>.ko.pptx). PDF 번역본을 지울 때 함께 지운다.
+// 렌더러에 "열려 있는 PDF 번역본" 후보로 내보내지 않도록 existingTranslations와 따로 둔다.
+function nativeTranslations(srcPath) {
+  const paper = paperFor(srcPath);
+  if (paper.document === 'translation') return [];
+  const file = nativeFormat(paper)?.translation;
+  return file && isPlainFile(file) ? [file] : [];
 }
 
 // ===== 번역본(.ko.pdf) 삭제 =====
@@ -62,7 +286,11 @@ function readWithPath(p) {
 // 살아남은 경로는 normalize해서 돌려준다: 렌더러의 pdfPaths도 같은 정규화를 거친 값이라,
 // 그래야 "지운 파일이 지금 화면에 열려 있는가"를 문자열로 비교할 수 있다(macOS의 /var ↔ /private/var).
 function existingTranslations(srcPath) {
-  return translationCandidates(srcPath, settings.dirFor('translations'))
+  const paper = paperFor(srcPath);
+  if (paper.document === 'translation') return [];
+  // 프로젝트 폴더의 논문은 자기 번역본만 다룬다 — 같은 원문의 다른 프로젝트·바깥 사본은 건드리지 않는다.
+  return [...new Set([paper.translation, ...(folderOf(paper.root) ? [] : paper.data.aliases).flatMap(input =>
+    translationCandidates(input, settings.dirFor('translations')))])]
     .filter((c) => { try { return fs.lstatSync(c).isFile(); } catch { return false; } })
     .map((c) => normalize(c));
 }
@@ -96,56 +324,118 @@ async function confirmDeleteTranslation(win, targets) {
   return response === 0;
 }
 
-// file이 dir 하위(또는 같음)인지. path.relative가 ..로 시작하지 않으면 하위.
-function isInside(dir, file) {
-  const rel = path.relative(dir, path.resolve(file));
-  return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
-}
-
-// 설정이 켜져 있으면 연 PDF를 보관 폴더(documents)에 사본으로 남긴다 —
-// 원본이 외장 드라이브 등에서 사라져도 기록이 남게. 실패해도 열기는 계속한다(콘솔 경고만).
-function archivePdfIfEnabled(p) {
-  try {
-    const s = settings.get();
-    if (!s.archivePdfOnOpen || !/\.pdf$/i.test(p)) return;
-    const docs = settings.dirFor('documents'); // storageDir/documents 보장
-    if (isInside(normalize(s.storageDir), p)) return; // 이미 보관 폴더 안에서 연 파일
-    const base = path.basename(p).replace(/\.pdf$/i, '');
-    const srcSize = fs.statSync(p).size;
-    // 같은 이름이 있고 크기가 같으면 이미 보관된 것으로 보고 skip. 다르면 base-2.pdf, base-3.pdf … 로.
-    for (let n = 1; n < 1000; n++) {
-      const dst = path.join(docs, n === 1 ? `${base}.pdf` : `${base}-${n}.pdf`);
-      if (!fs.existsSync(dst)) { fs.copyFileSync(p, dst); return; }
-      if (fs.statSync(dst).size === srcSize) return; // 이미 동일 사본이 있다
-    }
-  } catch (e) {
-    console.warn('PDF 보관 실패(무시):', e?.message || e);
-  }
-}
-
-function registerIpc() {
-  ipcMain.handle('dialog:openFile', async () => {
-    const win = BrowserWindow.getFocusedWindow();
+function registerIpc({ createWindow, tabSessions } = {}) {
+  const winOf = e => BrowserWindow.fromWebContents(e.sender);
+  // ===== 프로젝트 탭 =====
+  // 렌더러가 보낸 탭 경로는 표식일 뿐이다. 이 창이 연 프로젝트·작업 폴더 안의 프로젝트(project.tabProject)와
+  // 이 창의 세션에 이미 있던 경로(지난 실행에서 되살린 탭 — 지금은 드라이브가 빠져 있을 수 있다)만 남긴다.
+  ipcMain.on('tabs:save', (e, session) => {
+    try {
+      const prior = new Set(tabSessions?.get(e.sender.id)?.paths);
+      const paths = (Array.isArray(session?.paths) ? session.paths : [])
+        .filter(file => prior.has(file) || project.tabProject(e.sender.id, file));
+      tabSessions?.save(e.sender.id, { paths, active: session?.active });
+    } catch (error) { console.warn('프로젝트 탭을 저장하지 못했습니다:', error.message); }
+    e.returnValue = null;
+  });
+  // project:load와 같은 payload를 돌려주되 이벤트는 보내지 않는다 — 렌더러가 받아서 직접 연다.
+  ipcMain.handle('tabs:open', (e, file) => {
+    const target = project.tabProject(e.sender.id, file);
+    if (!target) throw new Error('이 창에서 열 수 있는 프로젝트가 아닙니다.');
+    return project.loadFrom(winOf(e), target, { send: false });
+  });
+  const importProjectArchive = (win, file) => project.importArchive(win, {
+    check: checkArchiveJobs, checkConflicts: checkArchiveConflicts, openWindow: createWindow,
+  }, file);
+  ipcMain.handle('dialog:openFile', async e => {
+    const win = winOf(e);
     const res = await dialog.showOpenDialog(win, { properties: ['openFile'] });
     if (res.canceled || !res.filePaths[0]) return null;
-    const p = allowPath(res.filePaths[0]);
+    const [file] = res.filePaths;
+    if (project.isArchive(file)) {
+      await importProjectArchive(win, file);
+      return null;
+    }
+    const p = allowPath(file);
     recentFiles.record(p);
     return readWithPath(p);
   });
 
   // ===== 프로젝트 =====
   // 경로 문자열은 렌더러에서 받지 않는다: 열기는 main이 dialog를 띄우고, 최근 항목은 id로 연다.
-  const winOf = (e) => BrowserWindow.fromWebContents(e.sender);
-  ipcMain.handle('project:open', (e) => project.open(winOf(e)));
+  ipcMain.handle('project:open', e => project.open(winOf(e), importProjectArchive));
   ipcMain.handle('project:open-recent', (e, id) => project.openRecent(winOf(e), id));
+  function checkArchiveJobs() {
+    if (explanationJobs.size || BrowserWindow.getAllWindows().some(({ webContents }) =>
+      jobs.has(webContents.id) || summaryJobs.has(webContents.id))) {
+      throw new Error('논문 번역·요약·설명이 끝난 뒤 프로젝트 묶음을 처리해 주세요.');
+    }
+  }
+  function checkArchiveConflicts(ids, workspaceDir) {
+    if (!ids.length) return;
+    const directories = ids.map(id => path.join(fs.realpathSync(workspaceDir), 'stash', id));
+    const aliases = new Set(directories.flatMap(root => {
+      const paper = paperProjects.read(root);
+      return [...(paper?.data.aliases || []), ...(paper?.data.translationAliases || [])].map(normalize);
+    }));
+    const open = [...windowPdfPaths.values()].some(files => files.some(file =>
+      aliases.has(file) || directories.some(root => file.startsWith(root + path.sep))));
+    if (open) throw new Error('가져오는 논문이 열려 있습니다. 해당 창의 문서를 닫은 뒤 다시 가져와 주세요.');
+  }
+  ipcMain.handle('project:export-archive', (e, snapshot, send) =>
+    project.exportArchive(winOf(e), snapshot, { check: checkArchiveJobs, send: send === true }));
+  ipcMain.handle('project:import-archive', e => importProjectArchive(winOf(e)));
+  // PDF를 새 프로젝트 폴더로 저장했는데 화면의 문서가 그 폴더 밖(원래 자리·다른 프로젝트)의 것이면,
+  // 새 폴더를 바로 다시 열어 화면을 그 폴더의 사본에 묶는다 — 이후의 메모·대화·마커·읽던 자리가 새 폴더에 남는다.
+  // 저장한 스냅샷(view·markers)이 새 폴더의 project.wcproj에 그대로 있어, 다시 열어도 읽던 상태를 잃지 않는다.
+  // 렌더러에는 reopened로 알린다(project:load가 이어받으므로 읽기 세션을 따로 옮기지 않게).
+  async function saveProject(e, snapshot, options) {
+    const win = winOf(e);
+    const before = project.currentFolder(e.sender.id);
+    const result = await project.save(win, snapshot, options);
+    if (!result?.ok || snapshot?.mode !== 'pdf') return result;
+    const real = file => { try { return fs.realpathSync(file); } catch { return null; } };
+    const outer = real(result.path);
+    try {
+      if (!outer || !fs.statSync(outer).isDirectory() || (before && real(before) === outer)) return result;
+    } catch { return result; }
+    const inside = file => !!real(file)?.startsWith(outer + path.sep);
+    if ([snapshot.files?.left, snapshot.files?.right].every(file => !file || inside(file))) return result;
+    try {
+      const loaded = project.loadFrom(win, result.path);
+      return { ...result, path: loaded.path, reopened: true }; // 렌더러가 project:load의 경로와 그대로 견줄 수 있게
+    } catch (error) {
+      console.warn('저장한 프로젝트 폴더를 다시 열지 못했습니다:', error.message);
+      return result; // 저장은 끝났다 — 렌더러가 예전처럼 읽기 세션만 옮긴다
+    }
+  }
   // name은 문자열만 통과시킨다(렌더러 이름 모달 결과). 나머지 경로 결정은 main이 한다.
   ipcMain.handle('project:save', (e, snapshot, name) =>
-    project.save(winOf(e), snapshot, { name: typeof name === 'string' ? name : undefined }));
+    saveProject(e, snapshot, { name: typeof name === 'string' ? name : undefined }));
   ipcMain.handle('project:save-as', (e, snapshot, name) =>
-    project.save(winOf(e), snapshot, { saveAs: true, name: typeof name === 'string' ? name : undefined }));
-  ipcMain.handle('project:recents', () => project.list().map(({ id, name }) => ({ id, name })));
+    saveProject(e, snapshot, { saveAs: true, name: typeof name === 'string' ? name : undefined }));
+  ipcMain.handle('project:recents', () => project.available().map(({ id, name }) => ({ id, name })));
+  // 읽기 상태: 경로는 이 창이 연 프로젝트를 고르는 표식일 뿐이고, 쓸 수 있는지는 project.js가 매번 다시 확인한다.
+  // 거부·실패는 예외가 아니라 null이다(자동 저장이 흐름을 깨지 않게). flush는 창을 닫을 때만 쓰는 동기 통로다.
+  ipcMain.handle('project:read-state', (e, visibleProject) => project.readState(e.sender.id, visibleProject));
+  ipcMain.handle('project:update-state', (e, visibleProject, patch) => project.updateState(e.sender.id, visibleProject, patch));
+  ipcMain.on('project:flush-state', (e, visibleProject, patch) => {
+    try { e.returnValue = project.updateState(e.sender.id, visibleProject, patch); }
+    catch { e.returnValue = null; }
+  });
+  ipcMain.handle('project:open-video', (e, url) => require('./videoWindow.js').openVideo(winOf(e), url));
+  ipcMain.handle('project:reveal', (e, rawPath) => {
+    const p = openedPdf(rawPath);
+    if (!p) throw new Error('이 세션에서 연 PDF가 아닙니다.');
+    const paper = paperFor(p);
+    shell.showItemInFolder(visibleProjectFor(e.sender.id, paper, p, { reveal: true }) || paper.projectFile);
+  });
 
-  ipcMain.handle('file:read', (_e, rawPath) => {
+  ipcMain.handle('file:read', async (e, rawPath) => {
+    if (project.isArchive(rawPath)) {
+      await importProjectArchive(winOf(e), rawPath);
+      return { handledAsProject: true };
+    }
     const p = allowPath(rawPath); // 사용자가 명시 선택(dialog/CLI/DnD/프로젝트)한 경로만 렌더러가 보냄
     recentFiles.record(p); // pane에 파일을 올리는 모든 경로가 여기를 지난다
     return readWithPath(p);
@@ -158,13 +448,125 @@ function registerIpc() {
     return { ok: true, mtimeMs: fs.statSync(p).mtimeMs };
   });
 
-  ipcMain.handle('file:readBytes', (_e, rawPath) => {
-    const p = allowPath(rawPath);
-    recentFiles.record(p);
+  ipcMain.handle('file:readBytes', async (e, rawPath) => {
+    const wcId = e.sender.id;
+    // 옮긴 프로젝트 폴더의 옛 경로로 다시 읽어도 지금 위치에서 읽는다.
+    let p = allowPath((typeof rawPath === 'string' && !fs.existsSync(rawPath) && openedPdf(rawPath)) || rawPath);
+    recentFiles.record(p); // 최근 목록에는 사용자가 고른 원본(.pptx 등)이 남는다
+    // PDF가 아닌 문서는 논문을 고르기 전에 PDF 미리보기로 바꾼다. 이후의 논문·프로젝트 흐름은 그 PDF로 그대로 돈다.
+    // 프로젝트 폴더로 다시 열 때는 이미 보관된 PDF가 오므로 여기를 지나지 않는다(다시 변환하지 않는다).
+    let prepared = null;
+    if ((documentType(p) || 'pdf') !== 'pdf') {
+      if (isDeleting(p)) throw new Error('삭제 중인 문서입니다.');
+      const controller = new AbortController();
+      const cancel = () => controller.abort();
+      e.sender.once('destroyed', cancel);
+      try {
+        // workspaceDir: 캐시가 사라졌어도 작업 폴더에 보관된 같은 원본의 미리보기를 되살려 같은 논문으로 연다.
+        const { storageDir, workspaceDir } = settings.get();
+        prepared = await documentFormats.prepare(p, { storageDir, workspaceDir, signal: controller.signal });
+        controller.signal.throwIfAborted();
+      } finally { e.sender.removeListener('destroyed', cancel); }
+      p = allowPath(prepared.path);
+    }
+    const previous = windowPapers.get(wcId);
+    let paper = null;
+    let staged = null;  // 처음 여는 원문의 임시 씨앗
+    let seeded = false; // paper가 씨앗(임시 논문·방금 번역을 붙인 폴더 논문)이라 폴더 논문으로 바뀌어야 한다
+    // 직전 원문 옆의 번역본(<이름>.ko.pdf). 다른 프로젝트 폴더 안의 파일은 붙이지 않는다.
+    if (previous && !deletingPapers.has(previous.data.sourceHash) && !isDeleting(previous.root)
+        && path.basename(p).replace(/\.ko\.pdf$/i, '.pdf') === previous.data.name && /\.ko\.pdf$/i.test(p)
+        && !folderOf(p) && !isDeleting(p)) {
+      if (!folderOf(previous.root)) paperProjects.attachTranslation(previous, p);
+      else {
+        // 프로젝트 폴더의 논문: 그 폴더의 번역으로 들이고 같은 프로젝트에서 연다(공유 stash에 새 논문을 만들지 않는다).
+        try {
+          paperProjects.attachTranslation(previous, p);
+          paper = { ...previous, document: 'translation' };
+          seeded = true;
+        } catch (error) { console.warn('번역본을 프로젝트 폴더에 들이지 못했습니다:', error.message); }
+      }
+    }
+    if (!paper && /\.pdf$/i.test(p)) {
+      staged = stagedPaper(p);
+      seeded = !!staged;
+      paper = staged?.paper || paperFor(p);
+    }
+    let visibleProject = null;
+    let paperKey;
+    if (paper) {
+      const { workspaceDir } = settings.get();
+      let own = null;
+      try {
+        for (;;) {
+          // 예전 공유 메모(.wcompare-notes)는 프로젝트 폴더로 복사되기 전에 보관 자료로 먼저 받아 둔다.
+          // 이미 동기화 중인 논문에서만 동작하고, 새 공유 메모 폴더는 만들지 않는다.
+          if (!folderOf(paper.root)) {
+            try { workspaceNotes.load(paper, workspaceDir); } catch (error) { console.warn(error.message); }
+          }
+          // 보이는 프로젝트: 이미 이 창의 프로젝트에 속한 문서면 그대로, 아니면 포커스 폴더에 만들거나 재사용한다.
+          visibleProject = visibleProjectFor(wcId, paper, p);
+          own = visibleProject ? privatePaperIn(visibleProject, p) : null;
+          if (own || !seeded) break;
+          // 씨앗이 프로젝트 폴더의 논문으로 이어지지 못했다: 예전 방식(공유 보관 자료)으로 연다.
+          seeded = false;
+          discardStaged(staged?.base);
+          staged = null;
+          paper = paperFor(p);
+        }
+      } finally { discardStaged(staged?.base); }
+      if (own) {
+        // 프로젝트 폴더: 이후의 번역·메모·마커·요약·설명·채팅은 모두 이 폴더 안의 사본을 쓴다.
+        // 메모는 폴더 안에만 저장하고 예전 공유 메모 폴더로 되돌려 쓰지 않는다.
+        paper = own;
+        p = allowPath(paperProjects.storedPath(own));
+        paperKey = tokenFor(wcId, visibleProject, own);
+      } else {
+        paperKey = paper.data.sourceHash;
+        openedPaperKeys.add(paperKey);
+        // Even an offline or read-only workspace must still let the PDF open.
+        // 작업 폴더 원본이 이동해도 현재 뷰와 마커가 동일한 보관 사본을 계속 사용한다.
+        try {
+          if (workspaceNotes.bind(paper, p, workspaceDir)) p = allowPath(paper.source);
+        }
+        catch (error) { console.warn(error.message); }
+      }
+    }
+    // 논문이 최종 위치(프로젝트 폴더 또는 공유 보관 자료)로 정해진 뒤에 원본 형식 파일과 그 정보를 들인다.
+    // 실패하면 열지 않는다 — 원본 없이 열리면 그 논문이 일반 PDF처럼 다뤄져 미리보기 PDF만 번역하게 된다.
+    if (prepared && paper && paper.document !== 'translation') {
+      try { prepared.attach(paper); }
+      catch (error) { throw new Error(`원본 문서를 논문 자료에 보관하지 못해 열 수 없습니다: ${error.message}`); }
+    }
+    const format = formatInfo(paper);
+    if (paper && paper.document !== 'translation') windowPapers.set(wcId, paper);
+    // 원본 형식에서 만든 번역 PDF는 링크 보정·가려진 글자 처리 대상이 아니다(원문 PDF 위에 덧쓴 번역이 아니다).
+    if (paper?.document === 'translation' && !format) {
+      try {
+        const report = await pdfLinks.ensureStoredLinks(paper);
+        if (report && p !== paper.translation && report.inputHash !== report.outputHash &&
+            [report.inputHash, report.priorHash].includes(readBytes(p).sha256)) p = allowPath(paper.translation);
+      } catch (error) { console.warn('번역 링크 보정 실패:', error.message); }
+    }
     const { bytes, byteSize, sha256 } = readBytes(p);
-    // 설정: PDF를 열 때 보관 폴더에 사본 저장 (원본이 외장 드라이브 등에서 사라져도 기록이 남게)
-    archivePdfIfEnabled(p);
-    return { path: p, ext: path.basename(p), bytes, byteSize, sha256 };
+    const hideOccludedText = pdfLinks.supported && paper?.document === 'translation' && !format;
+    if (hideOccludedText) openTranslations.set(p, { source: paper.source, sha256 });
+    else openTranslations.delete(p);
+    return { path: p, ext: path.basename(p), bytes, byteSize, sha256, hideOccludedText,
+      projectPath: paper?.projectFile, visibleProject, paperKey, document: paper?.document || 'original',
+      ...(format && { format }) };
+  });
+
+  ipcMain.handle('pdf:occluded-text', async (_event, path, sha256, page) => {
+    const translation = openTranslations.get(path);
+    if (!translation || sha256 !== translation.sha256 || !Number.isSafeInteger(page) || page < 1) return [];
+    try {
+      if (readBytes(path).sha256 !== sha256) return [];
+      return await pdfLinks.runPdfTool('occludedText.py', [translation.source, path, String(page)]);
+    } catch (error) {
+      console.warn('PDF 선택 레이어를 확인하지 못했습니다:', error.message);
+      return [];
+    }
   });
 
   ipcMain.handle('files:confirm-reload', async (e) => {
@@ -186,19 +588,27 @@ function registerIpc() {
     try { return { ok: true, models: await require('./codexEngine').modelCatalog() }; }
     catch (e) { return { ok: false, error: e.message || String(e) }; }
   });
+  const pdfModelStatuses = () => ({ local: localModel.status('local'), a100: localModel.status('a100'), onpod: localModel.status('onpod') });
+  ipcMain.handle('local-model:status', pdfModelStatuses);
+  ipcMain.handle('local-model:prepare', () => {
+    localModel.setSelected(settings.get().translate.engine);
+    return pdfModelStatuses();
+  });
   // 렌더러가 바꿀 수 있는 키는 아래 화이트리스트뿐이다 (storageDir는 빠져 있다 — 보관 폴더는
   // dialog를 거쳐야만 바뀐다. 렌더러가 임의 경로를 설정에 앉히면 그 경로가 곧 쓰기 대상이 된다).
   ipcMain.handle('settings:set', (_e, patch = {}) => {
     const next = {};
-    if (typeof patch.archivePdfOnOpen === 'boolean') next.archivePdfOnOpen = patch.archivePdfOnOpen;
-    if (typeof patch.keepTranslationsInStorage === 'boolean') next.keepTranslationsInStorage = patch.keepTranslationsInStorage;
     // shortcuts/translate/ui는 object면 그대로 넘기고 settingsStore가 하위 키·타입을 재검증한다.
     if (patch.shortcuts && typeof patch.shortcuts === 'object') next.shortcuts = patch.shortcuts;
     if (patch.ui && typeof patch.ui === 'object' && !Array.isArray(patch.ui)) next.ui = patch.ui;
     if (patch.translate && typeof patch.translate === 'object' && !Array.isArray(patch.translate)) {
-      if (patch.translate.engine && !['agy', 'claude', 'codex'].includes(patch.translate.engine)) throw new Error('지원하지 않는 번역 엔진입니다.');
+      if (patch.translate.engine && !['agy', 'claude', 'codex'].includes(patch.translate.engine)
+          && !localModel.isPdfEngine(patch.translate.engine)) throw new Error('지원하지 않는 번역 엔진입니다.');
       require('./codexEngine').buildCodexArgs(patch.translate);
-      next.translate = patch.translate;
+      const current = settings.get().translate;
+      const cloudEngine = localModel.isPdfEngine(patch.translate.engine) ? settings.nonPdfTranslate(current).engine
+        : patch.translate.engine || settings.nonPdfTranslate(current).engine;
+      next.translate = { ...patch.translate, cloudEngine };
     }
     // 요약 프롬프트 override도 같은 관용구로 통과시킨다. 이 화이트리스트에 키를 더하는 것을
     // 잊으면 settingsStore는 멀쩡한데 렌더러의 저장만 조용히 사라진다 — 오류도 안 난다.
@@ -214,13 +624,466 @@ function registerIpc() {
         next.summaryPrompts[k] = typeof v === 'string' ? v.slice(0, MAX_PROMPT_PART_CHARS) : v;
       }
     }
-    return settings.set(next);
+    if (patch.explanationPrompts && typeof patch.explanationPrompts === 'object' && !Array.isArray(patch.explanationPrompts)) {
+      next.explanationPrompts = {};
+      for (const kind of explanationPrompts.KINDS) {
+        if (typeof patch.explanationPrompts[kind] === 'string') {
+          next.explanationPrompts[kind] = patch.explanationPrompts[kind].slice(0, explanationPrompts.MAX_PROMPT_CHARS);
+        }
+      }
+    }
+    const saved = settings.set(next);
+    if (next.translate?.engine) localModel.setSelected(saved.translate.engine);
+    return saved;
   });
   ipcMain.handle('settings:pick-storage-dir', async (e) => {
     const win = BrowserWindow.fromWebContents(e.sender);
     const res = await dialog.showOpenDialog(win, { properties: ['openDirectory', 'createDirectory'] });
     if (res.canceled || !res.filePaths[0]) return null;
+    const active = BrowserWindow.getAllWindows().some(window =>
+      jobs.has(window.webContents.id) || summaryJobs.has(window.webContents.id) || memoJobs.has(window.webContents.id));
+    if (active || explanationJobs.size) throw new Error('진행 중인 작업이 끝난 뒤 저장 위치를 변경해 주세요.');
+    if (workspace.overlaps(res.filePaths[0], settings.get().workspaceDir)) {
+      throw new Error('보관 폴더는 작업 폴더와 겹칠 수 없습니다. 다른 폴더를 선택해 주세요.');
+    }
+    paperProjects.copyStorage(settings.get().storageDir, res.filePaths[0]);
     return settings.set({ storageDir: res.filePaths[0] }); // 절대경로만 통과(settingsStore가 검증)
+  });
+
+  // ===== 작업 폴더(왼쪽 파일 트리) =====
+  // 렌더러는 루트 기준 상대경로만 보낸다. 절대경로는 workspace.locate가 실제 루트(realpath) 아래로만
+  // 만들고, 심볼릭 링크·숨김 항목·루트 밖 경로를 거부한다. 루트 자체는 settings:set 화이트리스트에
+  // 없으므로 아래 pick-dir(dialog)로만 바뀐다 — storageDir와 같은 규율이다.
+  const workspaceRoot = () => workspace.openRoot(settings.get().workspaceDir);
+  const broadcastWorkspace = (change) => {
+    // 프로젝트 폴더 안의 메모 변경(projectNotes)은 경로째 보내지 않는다. 그 프로젝트의 그 논문을 연 창에만,
+    // 그 창이 이미 가진 토큰으로 바꿔 notes에 싣는다(같은 해시를 쓰는 다른 프로젝트·공유 논문은 건드리지 않는다).
+    const { projectNotes, ...plain } = change || {};
+    const changed = new Set();
+    const hit = new Map(); // token → 그 토큰을 가진 창(webContents id)
+    if (Array.isArray(projectNotes) && projectNotes.length) {
+      const actual = (dir) => {
+        try { return fs.realpathSync.native(dir).normalize('NFC'); } catch { return path.resolve(dir).normalize('NFC'); }
+      };
+      try {
+        const root = workspaceRoot();
+        for (const item of projectNotes) changed.add(actual(path.join(root, ...item.project.split('/'), 'stash', item.hash)));
+      } catch { /* 루트를 열 수 없으면 메모 알림만 건너뛴다 */ }
+      if (changed.size) for (const [token, entry] of paperTokens) if (changed.has(actual(entry.root))) hit.set(token, entry.wcId);
+    }
+    for (const win of BrowserWindow.getAllWindows()) {
+      if (win.webContents.isDestroyed()) continue;
+      let payload = plain;
+      const tokens = [...hit].filter(([, wcId]) => wcId === win.webContents.id).map(([token]) => token);
+      if (tokens.length) payload = { ...plain, notes: [...(plain.notes || []), ...tokens] };
+      win.webContents.send('workspace:changed', payload);
+    }
+  };
+  const workspaceWatcher = workspace.createWatcher(broadcastWorkspace);
+  // 루트를 열고(없으면 만들고) 감시를 건다. 실패해도 throw하지 않고 사유를 담아 돌려준다 —
+  // 외장 디스크가 빠진 상태에서도 사이드바가 "왜 비었는지"를 보여줄 수 있어야 한다.
+  function workspaceInfo() {
+    const dir = settings.get().workspaceDir;
+    try {
+      const root = workspaceRoot();
+      const watching = workspaceWatcher.watch(root);
+      return { ok: true, root, name: path.basename(root), watching };
+    } catch (error) {
+      workspaceWatcher.close();
+      return {
+        ok: false, root: dir, name: path.basename(dir), watching: false, error: error.message,
+        permission: accessDenied(error, dir),
+      };
+    }
+  }
+  // macOS 개인정보 보호(TCC)·권한 때문에 막힌 것인가. openRoot가 코드를 지운 오류는 같은 경로를 한 번 더 확인한다.
+  function accessDenied(error, dir) {
+    const denied = /\b(EPERM|EACCES)\b/;
+    if (denied.test(`${error?.code || ''} ${error?.message || ''}`)) return true;
+    if (typeof dir !== 'string' || !path.isAbsolute(dir)) return false;
+    try { fs.statSync(fs.realpathSync.native(dir)); } catch (probe) { return denied.test(String(probe?.code || '')); }
+    return false;
+  }
+  // 접근이 차단된 "지금 설정된" 작업 폴더를 사용자가 직접 다시 골라 접근을 허용한다(사이드바의 버튼으로만 불린다).
+  // 설정은 바꾸지 않는다 — 다른 폴더를 고르면 거절하고, 같은 폴더여도 실제로 읽히는지 확인한 뒤에만 성공을 알린다.
+  // WCOMPARE_TEST_WORKSPACE_REGRANT는 e2e 전용 심.
+  ipcMain.handle('workspace:regrant', async (e) => {
+    const dir = settings.get().workspaceDir;
+    if (typeof dir !== 'string' || !path.isAbsolute(dir)) throw new Error('작업 폴더 경로가 올바르지 않습니다.');
+    let picked = process.env.WCOMPARE_TEST_WORKSPACE_REGRANT;
+    if (!picked) {
+      const res = await dialog.showOpenDialog(winOf(e), {
+        title: '작업 폴더 접근 허용',
+        message: `현재 작업 폴더를 그대로 선택해 주세요: ${dir}`,
+        buttonLabel: '접근 허용',
+        defaultPath: dir,
+        properties: ['openDirectory'],
+      });
+      if (res.canceled || !res.filePaths[0]) return null;
+      [picked] = res.filePaths;
+    }
+    if (typeof picked !== 'string' || !path.isAbsolute(picked)) throw new Error('작업 폴더 경로가 올바르지 않습니다.');
+    const resolved = p => path.resolve(p).normalize('NFC');
+    const realOf = (p) => { try { return fs.realpathSync.native(p).normalize('NFC'); } catch { return null; } };
+    const realPicked = realOf(picked);
+    const same = resolved(picked) === resolved(dir) || (realPicked !== null && realPicked === realOf(dir));
+    if (!same) throw new Error(`현재 작업 폴더와 다른 폴더입니다. 설정은 바꾸지 않았습니다. 같은 폴더를 선택해 주세요: ${dir}`);
+    if (dir !== settings.get().workspaceDir) throw new Error('작업 폴더가 변경되어 취소했습니다.');
+    let root;
+    try {
+      root = workspaceRoot();
+      fs.readdirSync(root); // 실제로 목록이 읽히는지 확인한다
+    } catch (error) {
+      const denied = accessDenied(error, dir);
+      return {
+        ok: false,
+        denied,
+        error: denied
+          ? `작업 폴더 접근이 아직 차단되어 있습니다 (${/EACCES/.test(`${error.code} ${error.message}`) ? 'EACCES' : 'EPERM'}).`
+          : (error.code ? `폴더를 읽을 수 없습니다 (${error.code}).` : error.message),
+      };
+    }
+    workspaceWatcher.close(); // 막혀 있던 동안의 감시는 믿을 수 없다 — 새로 건다
+    const watching = workspaceWatcher.watch(root);
+    broadcastWorkspace({ dirs: null }); // 열린 창 모두 다시 읽는다(루트는 그대로)
+    return { ok: true, root, name: path.basename(root), watching };
+  });
+  ipcMain.handle('workspace:info', () => workspaceInfo());
+  ipcMain.handle('workspace:list', (_e, rel) => {
+    const root = workspaceRoot();
+    workspaceWatcher.watch(root);
+    return workspace.list(root, rel);
+  });
+  ipcMain.handle('workspace:mkdir', (_e, rel, name) => workspace.mkdir(workspaceRoot(), rel, name));
+  // 이 창이 새 프로젝트를 만들 폴더. 파일을 넘기면 그 부모 폴더, ''이면 루트다.
+  ipcMain.handle('workspace:focus', (e, rel) =>
+    ({ rel: project.setFocus(e.sender.id, workspace.dirRel(workspaceRoot(), rel)) }));
+  // 트리에서 고른 .wcproj가 가리키는 문서와 그 논문의 보관 자료 목록.
+  ipcMain.handle('workspace:details', (_e, rel) => {
+    const root = workspaceRoot();
+    return require('./workspaceProjects').details(root, rel, path.join(root, 'stash'));
+  });
+  // 프로젝트 정보 칸의 경로를 Finder에서 선택해 보여 준다. 렌더러가 보낸 경로는 "어느 줄인지" 고르는 표식일 뿐이다 —
+  // 프로젝트 정보를 지금 다시 읽어, 그 안에 실제로 있는(없음 표시가 아닌) 경로와 정확히 같을 때만 그 경로를 보여 준다.
+  ipcMain.handle('workspace:reveal-file', (_e, rel, target) => {
+    const root = workspaceRoot();
+    const data = require('./workspaceProjects').details(root, rel, path.join(root, 'stash'));
+    const shown = [{ path: data.path }, ...data.files].filter(file => file && !file.missing).map(file => file.path);
+    const found = typeof target === 'string' ? shown.find(item => typeof item === 'string' && item === target) : undefined;
+    if (!found || !path.isAbsolute(found) || !fs.existsSync(found)) {
+      throw new Error('경로를 찾을 수 없거나 프로젝트 정보가 변경되었습니다.');
+    }
+    shell.showItemInFolder(found);
+    return true;
+  });
+  // 가져올 원본은 main의 dialog가 고른다. 렌더러는 "어느 폴더에 넣을지"(상대경로)만 말한다.
+  // WCOMPARE_TEST_WORKSPACE_IMPORT는 e2e 전용 심이다(모달이 이벤트 루프를 막지 않게).
+  ipcMain.handle('workspace:import', async (e, rel) => {
+    const root = workspaceRoot();
+    workspace.locate(root, rel); // dialog를 띄우기 전에 대상 폴더부터 검문한다
+    let sources = process.env.WCOMPARE_TEST_WORKSPACE_IMPORT?.split(path.delimiter).filter(Boolean);
+    if (!sources) {
+      const res = await dialog.showOpenDialog(winOf(e), {
+        title: 'PDF·PowerPoint 가져오기',
+        buttonLabel: '가져오기',
+        properties: ['openFile', 'multiSelections'],
+        filters: [{ name: 'PDF·PowerPoint', extensions: [...viewExtensions] }],
+      });
+      if (res.canceled || !res.filePaths.length) return null;
+      sources = res.filePaths;
+    }
+    return workspace.importPdfs(root, rel, sources);
+  });
+  // 트리에서 클릭한 항목 열기. 사용자가 고른 작업 폴더 안의 항목을 직접 클릭한 것이므로
+  // dialog로 고른 파일과 같은 자격으로 허용목록에 올린다. 실제 읽기는 기존 file:read/readBytes가 한다.
+  ipcMain.handle('workspace:open', async (e, rel) => {
+    const found = await workspace.resolveOpen(workspaceRoot(), rel);
+    if (found.kind === 'project') {
+      project.loadFrom(winOf(e), found.path);
+      return { ...found, handledAsProject: true };
+    }
+    return { ...found, path: allowPath(found.path) };
+  });
+  // options: { canPaste, count } — 붙여넣을 것이 있는지와 선택 개수는 렌더러가 안다(클립보드는 렌더러 상태).
+  // 여러 항목을 골랐을 때는 한 항목에만 뜻이 있는 명령(열기·이름 변경·복제·Finder 등)을 빼고 보여 준다.
+  ipcMain.handle('workspace:menu', (e, rel, options = {}) => {
+    const win = winOf(e);
+    if (!win) return null;
+    const root = workspaceRoot();
+    const target = rel === '' ? null : workspace.actionTarget(root, rel);
+    const folder = !target || target.kind === 'dir';
+    const canPaste = options?.canPaste === true;
+    const multi = Boolean(target) && Number.isInteger(options?.count) && options.count > 1;
+    return new Promise(resolve => {
+      const action = (label, id, enabled = true) => ({ label, enabled, click: () => resolve(id) });
+      const separator = { type: 'separator' };
+      const paste = action('붙여넣기', 'paste', canPaste); // 파일 위에서는 그 부모 폴더에 붙인다
+      const items = [];
+      if (multi) {
+        items.push(action('잘라내기', 'cut'), action('복사', 'copy'), paste, action('폴더로 이동…', 'moveTo'),
+          separator, action('삭제…', 'trash'));
+      } else {
+        if (target) {
+          items.push(action(folder ? '폴더 열기' : '열기', 'open'), action('이름 변경…', 'rename'), separator,
+            action('잘라내기', 'cut'), action('복사', 'copy'), paste, action('복제', 'duplicate'),
+            action('폴더로 이동…', 'moveTo'), separator);
+        } else items.push(paste, separator);
+        if (folder) items.push(action('새 폴더', 'mkdir'), action('PDF·PowerPoint 가져오기…', 'import'), separator);
+        items.push(action('Finder에서 보기', 'reveal'), {
+          label: '경로 복사',
+          click: () => { clipboard.writeText(target?.abs || root); resolve('copied'); },
+        });
+        if (folder) items.push(action('모두 접기', 'collapseAll'));
+        if (target) items.push(separator, action('삭제…', 'trash'));
+        else items.push(action('새로 고침', 'refresh'));
+      }
+      Menu.buildFromTemplate(items).popup({ window: win, callback: () => setTimeout(() => resolve(null), 0) });
+    });
+  });
+
+  function itemChanged(root, rel, before, after) {
+    const prefix = before.abs.normalize('NFC');
+    const mapPath = file => {
+      const key = file.normalize('NFC');
+      if (key !== prefix && !key.startsWith(prefix + path.sep)) return file;
+      return after ? after.abs + key.slice(prefix.length) : null;
+    };
+    // 파일 시스템 변경이 이미 끝났으므로 최근 목록 저장 실패가 트리 갱신을 막지 않게 한다.
+    try { project.workspaceItemChanged(root, before.abs, mapPath); }
+    catch (error) { console.warn('최근 프로젝트 갱신 실패', error.message); }
+    try { recentFiles.remap(mapPath); }
+    catch (error) { console.warn('최근 파일 갱신 실패', error.message); }
+    let closed = [];
+    try { closed = remapOpened(mapPath); }
+    catch (error) { console.warn('열린 논문 경로 갱신 실패', error.message); }
+    // 탭은 절대경로로 따라간다(폴더째 옮겨도 그 아래 프로젝트가 함께). 트리 갱신보다 먼저 알린다.
+    try { tabSessions?.remap(mapPath); }
+    catch (error) { console.warn('프로젝트 탭 경로 갱신 실패', error.message); }
+    for (const win of BrowserWindow.getAllWindows()) {
+      if (!win.webContents.isDestroyed()) win.webContents.send('tabs:remap', { from: before.abs, to: after?.abs || null });
+    }
+    broadcastWorkspace({ item: { from: rel, to: after?.rel || null } });
+    // 지워진 프로젝트 폴더의 논문은 열어 둔 창에서 닫는다.
+    if (closed.length) broadcastWorkspace({ papers: closed });
+  }
+
+  // 옮기거나 지운 항목 아래에 열려 있던 PDF의 자격·별칭·열쇠를 따라 옮기거나 거둔다. 닫아야 할 논문 열쇠를 돌려준다.
+  function remapOpened(mapPath) {
+    for (const file of [...openedPdfs]) {
+      const mapped = mapPath(file);
+      if (mapped === file) continue;
+      openedPdfs.delete(file);
+      allowed.delete(file);
+      const translation = openTranslations.get(file);
+      openTranslations.delete(file);
+      const next = mapped ? allowPath(mapped) : null;
+      // 별칭은 언제나 가장 최근 위치를 가리킨다. 제자리로 돌아온 경로는 별칭이 아니라 실제 경로다.
+      for (const [old, target] of movedPaths) {
+        if (target !== file) continue;
+        if (next && next !== old) movedPaths.set(old, next); else movedPaths.delete(old);
+      }
+      if (!next) continue;
+      movedPaths.delete(next);
+      if (next !== file) movedPaths.set(file, next);
+      if (translation) openTranslations.set(next, { ...translation, source: mapPath(translation.source) || translation.source });
+    }
+    for (const [id, files] of windowPdfPaths) {
+      const next = files.map(file => (openedPdfs.has(file) ? file : movedPaths.get(file))).filter(Boolean);
+      if (next.length) windowPdfPaths.set(id, next); else windowPdfPaths.delete(id);
+    }
+    for (const [id, paper] of windowPapers) {
+      const mapped = mapPath(paper.root);
+      if (mapped === paper.root) continue;
+      const moved = mapped && paperProjects.read(mapped);
+      if (moved) windowPapers.set(id, { ...moved, document: paper.document });
+      else windowPapers.delete(id);
+    }
+    const closed = [];
+    for (const [token, entry] of paperTokens) {
+      const mapped = mapPath(entry.root);
+      if (mapped === entry.root) continue;
+      if (mapped) entry.root = normalize(mapped);
+      else { paperTokens.delete(token); closed.push(token); }
+    }
+    return closed;
+  }
+
+  ipcMain.handle('workspace:rename', (_event, rel, name) => {
+    const root = workspaceRoot();
+    const before = workspace.actionTarget(root, rel);
+    assertIdle(before.abs);
+    const after = workspace.renameItem(root, rel, name);
+    itemChanged(root, rel, before, after);
+    return { rel: after.rel };
+  });
+
+  // 작업 폴더 안에서 옮기기·복사. rels·dest는 루트 기준 상대경로뿐이다(절대경로는 workspaceTransfer가 만든다).
+  // 이동은 항목마다 itemChanged로 열린 프로젝트·최근 목록·포커스를 새 경로로 옮기고, 복사는 폴더 갱신만 알린다.
+  ipcMain.handle('workspace:transfer', async (_event, rels, dest, copy) => {
+    const root = workspaceRoot();
+    if (copy !== true) {
+      for (const rel of Array.isArray(rels) ? rels : []) {
+        let abs;
+        try { abs = workspace.actionTarget(root, rel).abs; } catch { continue; } // 잘못된 항목은 transfer가 거절한다
+        assertIdle(abs);
+      }
+    }
+    const result = await require('./workspaceTransfer.js').transfer(root, rels, dest, copy === true);
+    const dirs = new Set([dest]);
+    for (const item of result.items) {
+      if (copy === true) continue;
+      dirs.add(item.from.split('/').slice(0, -1).join('/'));
+      itemChanged(root, item.from, { abs: item.fromAbs }, { abs: item.toAbs, rel: item.to });
+    }
+    if (result.items.length) broadcastWorkspace({ dirs: [...dirs] });
+    return { items: result.items.map(({ from, to }) => ({ from, to })), errors: result.errors };
+  });
+
+  let trashing = false;
+  // input은 상대경로 하나 또는 배열(여러 항목 선택). 확인 창은 한 번만 띄우고, 확인 뒤 항목마다 다시 검증한다.
+  // 삭제는 앱 전체에서 한 번에 하나만 진행한다 — 두 창의 계획이 같은 stash를 두고 엇갈리지 않게.
+  // 지우는 프로젝트(.wcproj)에서만 쓰던 논문의 stash/<해시>도 함께 간다(workspaceDeletion이 남는 프로젝트의 참조를 센다).
+  ipcMain.handle('workspace:trash', async (e, input) => {
+    const win = winOf(e);
+    if (!win || trashing) return false;
+    const root = workspaceRoot();
+    if (Array.isArray(input) && (!input.length || input.length > 500 || input.some(item => typeof item !== 'string' || !item))) {
+      throw new Error('삭제할 항목이 올바르지 않습니다.');
+    }
+    const unique = Array.isArray(input) ? [...new Set(input)] : [input];
+    // 함께 고른 폴더 안의 항목은 그 폴더와 같이 간다.
+    const targets = unique.filter(item => !unique.some(other => other !== item && item.startsWith(`${other}/`)))
+      .map(item => ({ rel: item, before: workspace.actionTarget(root, item) }));
+    trashing = true;
+    try {
+      const deletion = require('./workspaceDeletion.js');
+      const plan = await deletion.plan(root, targets);
+      const remove = plan.remove || [];
+      const shared = plan.shared || [];
+      // 함께 지워질 논문. 이름과 "이 논문으로 열려 있는 PDF"는 stash가 아직 있을 때 읽어 둔다.
+      const papers = remove.map(dir => {
+        const paper = paperProjects.read(dir);
+        const aliases = new Set([...(paper?.data.aliases || []), ...(paper?.data.translationAliases || [])].map(normalize));
+        const inside = normalize(dir) + path.sep;
+        return { key: path.basename(dir), dir, name: paper?.data.name || path.basename(dir),
+          paths: () => [...openedPdfs].filter(file => file.startsWith(inside) || aliases.has(file)) };
+      });
+      // 프로젝트 폴더(<이름>.wcproj/)는 안의 자료까지 통째로 간다. 공유 stash 계획(plan)과는 무관하다.
+      const folders = targets.filter(target => {
+        try { return projectFolders.isFolder(target.before.abs); } catch { return false; }
+      });
+      const check = () => {
+        if (root !== workspaceRoot()) throw new Error('작업 폴더가 변경되어 삭제를 취소했습니다.');
+        if (papers.some(paper => busyUnder(paper.dir))) {
+          throw new Error('번역·요약·설명을 만들고 있는 논문의 보관 자료가 함께 삭제됩니다. 작업을 끝내거나 취소한 뒤 다시 삭제해 주세요.');
+        }
+        if (targets.some(target => busyUnder(target.before.abs))) {
+          throw new Error('번역·요약·설명·채팅이 진행 중인 프로젝트가 함께 삭제됩니다. 작업을 끝내거나 취소한 뒤 다시 삭제해 주세요.');
+        }
+      };
+      check();
+
+      const list = (items, max = 10) => items.slice(0, max).join('\n') + (items.length > max ? `\n… 외 ${items.length - max}개` : '');
+      const single = targets.length === 1 ? targets[0].before : null;
+      const lines = [];
+      if (folders.length) {
+        lines.push(`프로젝트 폴더 ${folders.length}개는 그 안의 원본 사본, 번역본, 웹 설명, 논문 해석, AI 요약, 메모, 채팅 기록, 하이라이트와 함께 통째로 이동합니다. `
+          + '이 프로젝트를 열어 둔 창에서는 문서가 닫힙니다.');
+      }
+      if (remove.length) {
+        if (targets.some(target => target.before.kind === 'dir')) lines.push('폴더는 안의 모든 파일과 하위 폴더도 함께 이동합니다.');
+        lines.push(`선택한 프로젝트에서만 쓰는 논문 ${remove.length}편의 보관 자료(stash)도 통째로 휴지통으로 이동합니다: `
+          + '원본 사본, 번역본, 웹 설명, 논문 해석, AI 요약, 메모(동기화된 노트 포함), 하이라이트.',
+          list(papers.map(paper => `· ${paper.name}`)),
+          '이 논문을 열어 둔 창에서는 문서가 닫힙니다. 작업 폴더 밖에 있는 원본 PDF는 지우지 않습니다.');
+      } else if (!(single && folders.length)) {
+        // 공유 논문이 있으면 "유지됩니다"는 아래 한 줄에서만 말한다.
+        const kept = text => (shared.length ? '' : ` ${text}`);
+        lines.push(single ? {
+          dir: `폴더 안의 모든 파일과 하위 폴더도 함께 이동합니다.${kept('작업 폴더의 stash 자료는 유지됩니다.')}`,
+          project: `프로젝트 파일만 이동합니다.${kept('stash에 보관된 원본, 번역, 해설, 메모(동기화된 노트 포함)와 하이라이트는 유지됩니다.')}`,
+          pdf: '선택한 PDF 파일을 이동합니다. stash에 보관된 사본은 유지됩니다.',
+          bundle: '선택한 프로젝트 묶음을 이동합니다. 이미 가져온 프로젝트는 유지됩니다.',
+        }[single.kind] : `폴더는 안의 모든 파일과 하위 폴더도 함께 이동합니다.${kept('stash에 보관된 자료는 유지됩니다.')}`);
+      }
+      // 공유 논문은 수만 알린다 — 검증되지 않았을 수 있는 보관 폴더의 project.json은 읽지 않는다.
+      if (shared.length) lines.push(`다른 프로젝트에서도 쓰는 논문 ${shared.length}편의 보관 자료(stash)는 유지됩니다.`);
+      if (plan.warnings?.length) lines.push(`주의\n${list(plan.warnings.map(warning => `· ${warning}`))}`);
+      lines.push(remove.length
+        ? 'Google Drive 등으로 동기화하는 작업 폴더에서는 다른 기기에서도 이 항목과 보관 자료가 함께 삭제됩니다.'
+        : 'Google Drive 등으로 동기화하는 작업 폴더에서는 다른 기기에도 삭제가 반영됩니다.');
+      const result = await dialog.showMessageBox(win, {
+        type: 'warning', title: '삭제 확인',
+        message: single ? `‘${path.basename(single.abs)}’ 항목을 휴지통으로 이동할까요?`
+          : `선택한 ${targets.length}개 항목을 휴지통으로 이동할까요?`,
+        detail: `${lines.join('\n')}\n\n${list(targets.map(target => target.rel))}`,
+        buttons: ['취소', '휴지통으로 이동'], defaultId: 0, cancelId: 0, noLink: true,
+      });
+      if (result.response !== 1 || win.isDestroyed()) return false;
+      check();
+
+      const removed = [];
+      for (const paper of papers) {
+        deletingPapers.add(paper.key);
+        for (const file of paper.paths()) deletingPapers.add(file);
+      }
+      // 지우는 항목 아래의 경로(프로젝트 폴더 안의 논문 포함)는 끝날 때까지 읽기·쓰기를 막는다.
+      for (const target of targets) deletingPapers.add(normalize(target.before.abs));
+      try {
+        await deletion.execute(root, targets, plan, {
+          trash: abs => shell.trashItem(abs),
+          check,
+          changed: (changedRel, before) => {
+            const paper = papers.find(item => changedRel === `stash/${item.key}`);
+            if (paper) {
+              // 지워진 논문으로 열려 있던 경로의 자격을 거둔다 — 남아 있는 창의 자동 저장이 stash를 되살리지 못하게.
+              for (const file of paper.paths()) { openedPdfs.delete(file); openTranslations.delete(file); }
+              openedPaperKeys.delete(paper.key);
+              // 같은 해시라도 프로젝트 폴더 안의 사본은 남는다.
+              for (const [id, opened] of windowPapers) {
+                if (opened.data.sourceHash === paper.key && path.relative(root, opened.root) === path.join('stash', paper.key)) windowPapers.delete(id);
+              }
+              removed.push(paper.key);
+            }
+            itemChanged(root, changedRel, before, null);
+          },
+        });
+      } finally {
+        deletingPapers.clear();
+        // 일부만 성공해도 실제로 지워진 논문은 모든 창에서 닫는다. 공유되어 남은 논문은 건드리지 않는다.
+        if (removed.length) broadcastWorkspace({ papers: removed });
+      }
+      return true;
+    } finally { trashing = false; }
+  });
+  ipcMain.handle('workspace:reveal', (_e, rel) => {
+    const root = workspaceRoot();
+    const { abs, parts } = workspace.locate(root, rel);
+    if (parts.length) shell.showItemInFolder(abs);
+    else shell.openPath(root);
+    return { ok: true };
+  });
+  // 작업 폴더 변경. 파일을 옮기거나 복사하지 않는다 — 작업 폴더는 사용자의 것이고 가리키는 곳만 바뀐다.
+  // WCOMPARE_TEST_WORKSPACE_PICK은 e2e 전용 심.
+  ipcMain.handle('workspace:pick-dir', async (e) => {
+    const current = settings.get();
+    let picked = process.env.WCOMPARE_TEST_WORKSPACE_PICK;
+    if (!picked) {
+      const res = await dialog.showOpenDialog(winOf(e), {
+        title: '작업 폴더 선택',
+        buttonLabel: '작업 폴더로 사용',
+        defaultPath: current.workspaceDir,
+        properties: ['openDirectory', 'createDirectory'],
+      });
+      if (res.canceled || !res.filePaths[0]) return null;
+      [picked] = res.filePaths;
+    }
+    const root = workspace.validateRoot(picked, { storageDir: current.storageDir });
+    settings.set({ workspaceDir: root }); // 절대경로만 통과(settingsStore가 검증)
+    project.clearFocus(); // 이전 작업 폴더 기준의 포커스는 더는 뜻이 없다
+    const info = workspaceInfo();
+    broadcastWorkspace({ root: true });
+    return info;
   });
 
   // agy 모델 목록 새로고침: "agy models"를 실행해 줄 단위 모델명을 뽑아 설정에 저장한다.
@@ -263,15 +1126,19 @@ function registerIpc() {
     return { ok: true, length: t.length };
   });
 
-  // ===== 실시간 사전 (외부 앱 위임) =====
-  // 인자를 받지 않는다: 선택 텍스트는 ShortcutDictionary가 자체적으로 읽으므로
-  // 렌더러가 경로/명령/텍스트를 조립할 필요가 없다(allowlist 원칙 유지).
-  // main은 Control+Shift+D 키 이벤트만 시스템에 합성한다.
-  // 테스트(WCOMPARE_DICT_FAKE): 실제 osascript(시스템 키 이벤트) 대신 성공을 흉내 낸다
+  // ===== 실시간 사전 (macOS 사전 앱) =====
+  // 렌더러는 선택 텍스트(문자열 하나)만 넘긴다. 길이 상한·영어 단어 검증·URL 조립은 전부
+  // shortcutDict.js가 하고, 여기서는 그 모듈이 만든 dict:// URL만 shell.openExternal로 연다
+  // (렌더러가 URL·명령을 조립하지 못한다 — allowlist 원칙 유지. 셸·AppleScript·클립보드 미사용).
+  // 테스트(WCOMPARE_DICT_FAKE): 실제 사전 앱을 띄우지 않고 성공만 흉내 낸다
   // — transpaper의 env 주입 시맨틱과 동일한 테스트 심(seam).
-  const fakeDictRun = process.env.WCOMPARE_DICT_FAKE ? () => Promise.resolve({}) : null;
-  ipcMain.handle('dict:external', async () =>
-    triggerShortcutDict(fakeDictRun ? { run: fakeDictRun } : undefined));
+  const openDictUrl = process.env.WCOMPARE_DICT_FAKE
+    ? () => Promise.resolve()
+    : (url) => shell.openExternal(url);
+  ipcMain.handle('dict:lookup', async (_e, text) => {
+    if (typeof text !== 'string') return { ok: false, code: 'not-word' };
+    return lookupInDictionary(text, { open: openDictUrl });
+  });
 
   ipcMain.handle('lint:run', (_e, payload) => lint(payload));
 
@@ -293,14 +1160,45 @@ function registerIpc() {
   //  - save: 미허용 경로면 throw로 명확히 거부(테스트 가능). markers는 markerStore가 sanitize 후 기록.
   //  - load: 미허용 경로면 조용히 [] 반환(복원은 열기 직후 자동 실행이라 예외로 흐름을 깨지 않는다).
   ipcMain.handle('markers:save', (_e, rawPath, markers) => {
-    const p = normalize(rawPath);
-    if (!openedPdfs.has(p)) throw new Error('markers save denied: 이 세션에서 연 PDF가 아닙니다');
-    return markerStore.save(settings.dirFor('markers'), p, markers);
+    const p = openedPdf(rawPath);
+    if (!p) throw new Error('markers save denied: 이 세션에서 연 PDF가 아닙니다');
+    const paper = paperFor(p);
+    return markerStore.saveFile(path.join(paper.root, 'annotations', `${paper.document || 'original'}.json`), p, Array.isArray(markers) ? markers.filter(m => !sentenceSync.derived(m?.id)) : []);
   });
   ipcMain.handle('markers:load', (_e, rawPath) => {
-    const p = normalize(rawPath);
-    if (!openedPdfs.has(p)) return [];
-    return markerStore.load(settings.dirFor('markers'), p);
+    const p = openedPdf(rawPath);
+    if (!p) return [];
+    const paper = paperFor(p);
+    const marks = markerStore.loadFile(path.join(paper.root, 'annotations', `${paper.document || 'original'}.json`));
+    if (paper.document !== 'translation') marks.push(...sentenceSync.linked(paper).flatMap(row => row.original));
+    return marks;
+  });
+
+  function markerPaper(rawPath) {
+    const p = openedPdf(rawPath);
+    if (!p) throw new Error('이 세션에서 열린 PDF가 아닙니다.');
+    return paperFor(p);
+  }
+  function publishMarkers(change) {
+    if (change) for (const win of BrowserWindow.getAllWindows()) {
+      if (!win.webContents.isDestroyed()) win.webContents.send('markers:changed-pair', change);
+    }
+  }
+  ipcMain.handle('markers:align', async (e, rawPath, marker, selection) => {
+    const paper = markerPaper(rawPath);
+    if (paper.document !== 'translation' || readBytes(openedPdf(rawPath)).sha256 !== readBytes(paper.translation).sha256) return null;
+    const controller = new AbortController();
+    const cancel = () => controller.abort();
+    e.sender.once('destroyed', cancel);
+    const release = holdPaper(paper);
+    try { return await sentenceSync.align(paper, marker, selection, settings.nonPdfTranslate(settings.get().translate), controller.signal); }
+    finally { release(); e.sender.removeListener('destroyed', cancel); }
+  });
+  ipcMain.handle('markers:attach-pair', (_e, rawPath, id, match) => {
+    publishMarkers(sentenceSync.attach(markerPaper(rawPath), id, match));
+  });
+  ipcMain.handle('markers:unlink', (_e, rawPath, id) => {
+    publishMarkers(sentenceSync.unlink(markerPaper(rawPath), id));
   });
 
   // ===== URL로 PDF 열기 =====
@@ -324,32 +1222,81 @@ function registerIpc() {
   ipcMain.handle('pdf:translate', async (e, { path: rawPath, force } = {}) => {
     const wc = e.sender;
     const wcId = wc.id;
-    const p = normalize(rawPath);
-    if (!openedPdfs.has(p)) throw new Error('translate denied: 이 세션에서 연 PDF가 아닙니다');
+    const p = openedPdf(rawPath);
+    if (!p) throw new Error('translate denied: 이 세션에서 연 PDF가 아닙니다');
     if (jobs.has(wcId)) throw new Error('이 창에서 이미 번역이 진행 중입니다');
 
     const s = settings.get();
-    const output = s.keepTranslationsInStorage
-      ? path.join(settings.dirFor('translations'), path.basename(p).replace(/\.pdf$/i, '') + '.ko.pdf')
-      : outputPathFor(p);
-    if (!force && fs.existsSync(output)) return { output, existed: true };
+    const paper = paperFor(p);
+    const output = paper.translation;
+    // 원본 형식(PowerPoint 등)이 있는 논문은 그 형식 그대로 번역하고, 화면에는 번역본에서 만든 PDF를 보여 준다.
+    // 번역은 documentFormats가 맡는다(엔진 설정은 로컬 모델을 포함해 그대로 넘긴다) — 로컬 PDF 파이프라인은 PDF 전용이다.
+    const native = nativeFormat(paper);
+    const local = !native && localModel.isPdfEngine(s.translate.engine);
+    const previous = local && pdfLinks.readJson(path.join(paper.aiDir, 'translation.json'));
+    // 원본 형식의 번역은 PDF와 편집 가능한 번역본(.ko.pptx)이 둘 다 있어야 다시 쓴다.
+    const reusable = native ? isPlainFile(native.translation)
+      : (!local || previous?.engine === s.translate.engine && previous.model === localModel.configuredModel(s.translate.engine)
+        && previous.pipelineVersion === LOCAL_PDF_PIPELINE && previous.outputHash === readBytes(output).sha256);
+    if (!force && fs.existsSync(output) && reusable) {
+      return { output: allowPath(output), existed: true };
+    }
+    // 원본 형식 문서의 미리보기인데 그 원본 정보가 없으면 미리보기 PDF만 번역하게 된다 — 조용히 그러지 않고 알린다.
+    if (!native && documentFormats.isPreview(paper.source)) {
+      throw new Error('원본 문서 정보를 찾을 수 없어 번역할 수 없습니다. 원본 파일(.pptx 등)을 다시 열어 주세요.');
+    }
     // 같은 출력 경로를 다른 창이 이미 쓰고 있으면 거부 — 같은 파일을 두 창에서 동시에 덮어쓰는 것을 막는다.
     if (jobs.outputInUse(output)) throw new Error('같은 파일을 다른 창에서 번역 중입니다');
 
-    const job = translate(p, {
+    fs.mkdirSync(path.dirname(output), { recursive: true });
+    const staging = path.join(path.dirname(output), `.${randomUUID()}.ko.pdf`);
+    const options = {
       onProgress: (d) => { if (!wc.isDestroyed()) wc.send('pdf:translate:progress', d); },
-      output,
+      output: staging,
       translateSettings: s.translate,
-    });
-    jobs.add(wcId, output, job);
+    };
+    // nativeJob: { promise, cancel, commit, cleanup }. 번역한 원본 형식 파일과 번역 PDF는 commit(output)이 제자리에 올린다.
+    const nativeJob = native ? documentFormats.startTranslation(paper, options) : null;
+    const job = nativeJob || translate(paper.source, options);
+    const controller = new AbortController();
+    const tracked = { cancel() { controller.abort(); job.cancel(); } };
+    jobs.add(wcId, output, tracked);
+    const release = holdPaper(paper);
     try {
-      const res = await job.promise;
-      const out = normalize(res.output);
+      const { linkHints, sentencePairs, typography, ...res } = await job.promise;
+      // 링크 보정은 원문 PDF 위에 덧쓴 번역 PDF에만 한다.
+      const report = nativeJob ? null
+        : await pdfLinks.repairFile(paper, res.output, { hints: linkHints, typography, signal: controller.signal });
+      controller.signal.throwIfAborted();
+      if (local && fs.existsSync(output)) {
+        const history = path.join(paper.aiDir, 'translation-history', readBytes(output).sha256 + '.pdf');
+        fs.mkdirSync(path.dirname(history), { recursive: true });
+        if (!fs.existsSync(history)) fs.copyFileSync(output, history, fs.constants.COPYFILE_EXCL);
+      }
+      // 원본 형식: 편집 가능한 번역본과 그 PDF를 짝으로 올린다 — 도중에 실패하면 commit이 이전 짝으로 되돌린다.
+      if (nativeJob) nativeJob.commit(output);
+      else fs.renameSync(res.output, output);
+      pdfLinks.saveReport(paper, report);
+      if (typography?.length) pdfLinks.writeJson(path.join(paper.aiDir, 'translation-typography.json'),
+        { sourceHash: paper.data.sourceHash, outputHash: report?.outputHash || readBytes(output).sha256, pairs: typography });
+      if (sentencePairs?.length) pdfLinks.writeJson(path.join(paper.aiDir, 'sentence-pairs.json'),
+        { sourceHash: paper.data.sourceHash, outputHash: report?.outputHash || readBytes(output).sha256, pairs: sentencePairs });
+      paperProjects.translationSaved(paper, {
+        ...s.translate, partial: res.partial,
+        ...(native && { format: native.type }),
+        ...(local && { model: res.model, pipelineVersion: LOCAL_PDF_PIPELINE, outputHash: report?.outputHash || readBytes(output).sha256,
+          translatedBlocks: res.translatedBlocks, untranslatedBlocks: res.untranslatedBlocks }),
+      });
+      const out = normalize(output);
       allowed.add(out);
       openedPdfs.add(out);
       return { ...res, output: out, existed: false };
     } finally {
-      jobs.remove(wcId);
+      release();
+      if (jobs.get(wcId)?.job === tracked) jobs.remove(wcId);
+      fs.rmSync(staging, { force: true });
+      try { await nativeJob?.cleanup(); }
+      catch (error) { console.warn('번역 임시 자료를 정리하지 못했습니다:', error.message); }
     }
   });
 
@@ -365,9 +1312,8 @@ function registerIpc() {
   ipcMain.handle('pdf:translation:info', (_e, rawPaths) => {
     const list = Array.isArray(rawPaths) ? rawPaths : [rawPaths];
     for (const raw of list) {
-      if (typeof raw !== 'string' || !raw) continue;
-      const p = normalize(raw);
-      if (!openedPdfs.has(p)) continue;
+      const p = openedPdf(raw);
+      if (!p) continue;
       const targets = existingTranslations(p);
       if (targets.length) return { source: p, targets };
     }
@@ -378,22 +1324,49 @@ function registerIpc() {
   // 완전 삭제가 아니라 휴지통으로 옮긴다 — 수 분짜리 AI 작업의 결과물이라 오조작의 대가가 크다.
   // 휴지통이 실패하면 거기서 멈춘다: 되돌릴 수 있다고 물어 놓고 되돌릴 수 없게 지우지 않는다.
   ipcMain.handle('pdf:translation:delete', async (e, rawPath) => {
-    const p = normalize(rawPath);
-    if (!openedPdfs.has(p)) throw new Error('삭제 거부: 이 세션에서 연 PDF가 아닙니다');
+    const p = openedPdf(rawPath);
+    if (!p) throw new Error('삭제 거부: 이 세션에서 연 PDF가 아닙니다');
 
     const targets = existingTranslations(p);
-    if (!targets.length) return { removed: [], canceled: false };
+    // 번역 PDF와 짝인 원본 형식 번역본(.ko.pptx)도 함께 지운다. removed에는 PDF만 담는다(렌더러가 열린 PDF와 견준다).
+    const companions = nativeTranslations(p);
+    if (!targets.length && !companions.length) return { removed: [], canceled: false };
     // 지금 만들어지고 있는 파일은 지우지 않는다 — 다른 창이 쓰는 중인 출력까지 포함해서 막는다.
-    if (targets.some((t) => jobs.outputInUse(t))) throw new Error('번역이 진행 중인 파일은 삭제할 수 없습니다');
+    // 원본 형식 번역의 job은 PDF 출력 경로(paper.translation)로 등록되므로 그 경로로 확인한다.
+    const pending = [...targets, ...(companions.length ? [paperFor(p).translation] : [])];
+    const assertIdle = () => {
+      if (pending.some((t) => jobs.outputInUse(t))) throw new Error('번역이 진행 중인 파일은 삭제할 수 없습니다');
+    };
+    assertIdle();
 
     const win = BrowserWindow.fromWebContents(e.sender);
-    if (!(await confirmDeleteTranslation(win, targets))) return { removed: [], canceled: true };
+    if (!(await confirmDeleteTranslation(win, [...targets, ...companions]))) return { removed: [], canceled: true };
+    // 확인 창이 떠 있는 동안 다른 창이 같은 출력으로 번역을 시작했을 수 있다 — 지우기 직전에 다시 확인한다.
+    assertIdle();
 
+    // 원본 형식 번역본을 먼저 옮긴다: 도중에 실패해도 번역 PDF가 남아 화면과 삭제 대상 판정이 그대로다
+    // (PDF만 사라지고 .ko.pptx가 남으면 다시 지울 길이 없는 반쪽이 된다).
     const removed = [];
-    for (const t of targets) {
-      await removeTranslationFile(t); // 실패하면 throw → 렌더러가 사유를 그대로 보여준다
-      removed.push(t);
+    let changed = false;
+    try {
+      for (const file of companions) {
+        await removeTranslationFile(file); // 실패하면 throw → 렌더러가 사유를 그대로 보여준다
+        changed = true;
+      }
+      for (const t of targets) {
+        await removeTranslationFile(t);
+        removed.push(t);
+        changed = true;
+      }
+    } catch (error) {
+      // 일부만 옮겨진 상태도 기록한다 — 기록이 실패해도 알릴 것은 삭제 실패의 원인이다.
+      if (changed) {
+        try { paperProjects.savedSnapshot(paperFor(p)); }
+        catch (failure) { console.warn('번역본 삭제 뒤 상태를 기록하지 못했습니다:', failure.message); }
+      }
+      throw error;
     }
+    paperProjects.savedSnapshot(paperFor(p));
     return { removed, canceled: false };
   });
 
@@ -440,7 +1413,7 @@ function registerIpc() {
     const p = rawPath ? normalize(rawPath) : null;
     if (p && !allowed.has(p)) throw new Error('memo translate denied: 이 세션에서 연 메모가 아닙니다');
     if (memoJobs.has(wcId)) throw new Error('이 창에서 이미 번역이 진행 중입니다');
-    const job = translateMemo(content, { translateSettings: settings.get().translate });
+    const job = translateMemo(content, { translateSettings: settings.nonPdfTranslate(settings.get().translate) });
     memoJobs.add(wcId, p, job);
     try {
       return await job.promise;
@@ -451,8 +1424,11 @@ function registerIpc() {
 
   // 지금 이 창에 올라와 있는 파일 목록 — 메뉴가 경로를 보여주기 위한 것.
   // 렌더러는 상태가 바뀔 만한 자리마다 부담 없이 부르고, 값이 같으면 openFiles가 되돌린다.
-  ipcMain.handle('window:set-open-files', (e, entries) => {
+  ipcMain.handle('window:set-open-files', (e, entries, pdfPaths) => {
     openFiles.set(e.sender.id, entries);
+    const pdfs = Array.isArray(pdfPaths) ? pdfPaths.slice(0, 2).map(openedPdf).filter(Boolean) : [];
+    if (pdfs.length) windowPdfPaths.set(e.sender.id, pdfs);
+    else windowPdfPaths.delete(e.sender.id);
     return { ok: true };
   });
 
@@ -463,23 +1439,33 @@ function registerIpc() {
 
   ipcMain.handle('pdf:summarize', async (e, { path: rawPath, kind, title, outline, text } = {}) => {
     const wcId = e.sender.id;
-    const p = normalize(rawPath);
-    if (!openedPdfs.has(p)) throw new Error('summarize denied: 이 세션에서 연 PDF가 아닙니다');
+    const p = openedPdf(rawPath);
+    if (!p) throw new Error('summarize denied: 이 세션에서 연 PDF가 아닙니다');
     if (!SUMMARY_KINDS.includes(kind)) throw new Error(`알 수 없는 요약 종류: ${kind}`);
     if (summaryJobs.has(wcId)) throw new Error('이 창에서 이미 요약이 진행 중입니다');
 
     const s = settings.get();
+    const paper = paperFor(p);
     // summaryPrompts는 사용자가 설정창에서 고친 프롬프트 문구다. 여기서는 설정을 그대로 넘기기만 하고
     // 빈 칸→기본값 대체·제어문자 제거·칸당 길이 상한은 paperSummary가 한다 — 프롬프트를 조립하는
     // 곳이 한 군데뿐이어야 "빈 문자열 = 내장 기본값" 관례가 호출부마다 갈리지 않는다.
+    const outputKey = `${paper.root}::${paper.document || 'original'}::${kind}`;
+    if (summaryJobs.outputInUse(outputKey)) throw new Error('다른 창에서 같은 논문의 요약을 생성하고 있습니다.');
+    const translateSettings = settings.nonPdfTranslate(s.translate);
     const job = summarize(kind, { title, outline, text }, {
-      translateSettings: s.translate,
+      translateSettings,
       summaryPrompts: s.summaryPrompts,
     });
-    summaryJobs.add(wcId, `${p}::${kind}`, job);
+    summaryJobs.add(wcId, outputKey, job);
+    const release = holdPaper(paper);
     try {
-      return await job.promise;
+      const result = await job.promise;
+      paperProjects.saveSummary(paper, { [kind]: result.content }, {
+        engine: translateSettings.engine, model: translateSettings[`${translateSettings.engine}Model`], truncated: result.truncated,
+      });
+      return result;
     } finally {
+      release();
       summaryJobs.remove(wcId);
     }
   });
@@ -489,33 +1475,54 @@ function registerIpc() {
     return { ok: true };
   });
 
-  ipcMain.handle('explanation:load', (_e, rawPath) => {
-    const p = normalize(rawPath);
-    if (!openedPdfs.has(p)) throw new Error('이 세션에서 연 PDF가 아닙니다.');
-    const id = paperExplanation.identity(p);
-    const result = paperExplanation.load(settings.dirFor('explanations'), id);
-    return result ? exposeReader(result, p) : null;
+  ipcMain.handle('explanation:prompt-defaults', () => explanationPrompts.DEFAULTS);
+  async function loadReader(paper, dir, id) {
+    const result = await paperExplanation.loadForDisplay(dir, id);
+    if (!result) return null;
+    if (result.siteName) paperProjects.explanationSaved(paper, result);
+    return exposeReader(result, paper.source, paper.data.portableImported === true);
+  }
+  ipcMain.handle('explanation:load', (_e, rawPath, kind = 'web') => {
+    explanationPrompts.validateKind(kind);
+    const p = openedPdf(rawPath);
+    if (!p) throw new Error('이 세션에서 연 PDF가 아닙니다.');
+    const paper = paperFor(p);
+    const id = paperExplanation.identity(paper.source, undefined, kind);
+    return loadReader(paper, kind === 'web' ? paper.explanationDir : paper.interpretationDir, id);
   });
-  ipcMain.handle('explanation:generate', async (event, { path: rawPath, force = false, sourcePages } = {}) => {
-    const p = normalize(rawPath);
-    if (!openedPdfs.has(p)) throw new Error('이 세션에서 연 PDF가 아닙니다.');
+  ipcMain.handle('explanation:generate', async (event, { path: rawPath, kind = 'web', force = false, sourcePages, sourceOutline } = {}) => {
+    explanationPrompts.validateKind(kind);
+    const p = openedPdf(rawPath);
+    if (!p) throw new Error('이 세션에서 연 PDF가 아닙니다.');
     const wcId = event.sender.id;
-    if (explanationJobs.has(wcId)) throw new Error('이 창에서 설명을 생성하고 있습니다.');
-    const id = paperExplanation.identity(p);
-    const dir = settings.dirFor('explanations');
-    const cached = !force && paperExplanation.load(dir, id);
-    if (cached) return exposeReader(cached, p);
-    for (const entry of explanationJobs.values()) {
-      if (entry.key === id.key) throw new Error('다른 창에서 이 논문의 설명을 생성하고 있습니다. 완료 후 다시 열어 주세요.');
+    const paper = paperFor(p);
+    const id = paperExplanation.identity(paper.source, undefined, kind);
+    const dir = kind === 'web' ? paper.explanationDir : paper.interpretationDir;
+    if (!force) {
+      const cached = await loadReader(paper, dir, id);
+      if (cached) return cached;
     }
-    const job = paperExplanation.generate(p, { dir, id, sourcePages, translateSettings: settings.get().translate,
+    if (explanationJobs.has(wcId)) throw new Error('이 창에서 설명을 생성하고 있습니다.');
+    // 같은 원문이라도 프로젝트 폴더가 다르면 다른 자료다.
+    const jobKey = `${paper.root}::${id.key}`;
+    for (const entry of explanationJobs.values()) {
+      if (entry.key === jobKey) throw new Error('다른 창에서 이 논문의 설명을 생성하고 있습니다. 완료 후 다시 열어 주세요.');
+    }
+    const settingsValue = settings.get();
+    const job = paperExplanation.generate(paper.source, { dir, id, kind, sourcePages, sourceOutline,
+      instructions: settingsValue.explanationPrompts[kind], translateSettings: settings.nonPdfTranslate(settingsValue.translate),
       onProgress: progress => {
-        if (!event.sender.isDestroyed()) event.sender.send('explanation:progress', { path: p, ...progress });
+        if (!event.sender.isDestroyed()) event.sender.send('explanation:progress', { path: p, kind, ...progress });
       },
     });
-    explanationJobs.set(wcId, { key: id.key, job });
-    try { return exposeReader(await job.promise, p); }
-    finally { explanationJobs.delete(wcId); }
+    explanationJobs.set(wcId, { key: jobKey, job });
+    const release = holdPaper(paper);
+    try {
+      const result = await job.promise;
+      paperProjects.explanationSaved(paper, result);
+      return exposeReader(result, paper.source, paper.data.portableImported === true);
+    }
+    finally { release(); explanationJobs.delete(wcId); }
   });
   ipcMain.handle('explanation:cancel', event => {
     explanationJobs.get(event.sender.id)?.job.cancel();
@@ -524,15 +1531,46 @@ function registerIpc() {
   // 요약 캐시. 마커와 같은 규율 — save는 미허용 경로면 throw로 명확히 거부하고,
   // load는 조용히 빈 값을 준다(복원은 열기 직후 자동 실행이라 예외로 흐름을 끊지 않는다).
   ipcMain.handle('summary:load', (_e, rawPath) => {
-    const p = normalize(rawPath);
-    if (!openedPdfs.has(p)) return { parts: { overview: '', narrative: '', sections: '', flow: '' }, meta: null };
-    return summaryStore.load(settings.dirFor('summaries'), p);
+    const p = openedPdf(rawPath);
+    if (!p) return { parts: { overview: '', narrative: '', sections: '', flow: '' }, meta: null };
+    return paperProjects.loadSummary(paperFor(p));
   });
   ipcMain.handle('summary:save', (_e, rawPath, parts, meta) => {
-    const p = normalize(rawPath);
-    if (!openedPdfs.has(p)) throw new Error('summary save denied: 이 세션에서 연 PDF가 아닙니다');
-    return summaryStore.save(settings.dirFor('summaries'), p, parts, meta);
+    const p = openedPdf(rawPath);
+    if (!p) throw new Error('summary save denied: 이 세션에서 연 PDF가 아닙니다');
+    return paperProjects.saveSummary(paperFor(p), parts, meta);
   });
+
+  function notesProject(key) {
+    if (!openedPaperKeys.has(key)) throw new Error('이 세션에서 연 논문이 아닙니다.');
+    if (deletingPapers.has(key)) throw new Error('삭제 중인 논문입니다.');
+    const paper = paperProjects.read(path.join(settings.get().workspaceDir, 'stash', key));
+    if (!paper) throw new Error('논문 프로젝트를 찾을 수 없습니다.');
+    return paper;
+  }
+  // 프로젝트 폴더의 논문(토큰)은 그 폴더 안의 메모만 읽고 쓴다 — 공유 메모 폴더(.wcompare-notes)와 동기화하지 않는다.
+  ipcMain.handle('paper-notes:load', (e, key) => (paperTokens.has(key)
+    ? paperProjects.loadNotes(privatePaper(e.sender.id, key))
+    : workspaceNotes.load(notesProject(key), settings.get().workspaceDir)));
+  ipcMain.handle('paper-notes:save', (e, key, patch) => (paperTokens.has(key)
+    ? paperProjects.saveNotes(privatePaper(e.sender.id, key), patch)
+    : workspaceNotes.save(notesProject(key), patch, settings.get().workspaceDir)));
+
+  // ===== 프로젝트 채팅 =====
+  // 렌더러는 논문 열쇠와 글만 보낸다. 작업 폴더(cwd)·엔진·모델은 backend가 열쇠에서 확인한 논문과 설정으로 정한다.
+  chat = require('./projectChat.js').createProjectChat({ resolvePaper: chatPaper, holdPaper });
+  ipcMain.handle('chat:load', (e, key) => chat.load(e.sender.id, key));
+  ipcMain.handle('chat:send', async (e, key, payload) => {
+    const wc = e.sender;
+    const result = await chat.send(wc.id, key, chatPayload(payload), (detail) => {
+      if (!wc.isDestroyed()) wc.send('chat:progress', { key, detail: String(detail ?? '') });
+    });
+    // 채팅이 페이지 메모를 썼으면 이 창의 메모 패널도 다시 읽는다.
+    if (result?.writtenPages?.length && !wc.isDestroyed()) wc.send('workspace:changed', { notes: [key], dirs: [] }); // dirs: 트리는 다시 읽지 않는다
+    return result;
+  });
+  ipcMain.handle('chat:reset', (e, key) => chat.reset(e.sender.id, key));
+  ipcMain.handle('chat:cancel', (e, key) => chat.cancel(e.sender.id, key));
 
   // 내장 요약 프롬프트 원문. 설정창이 편집 칸을 열 때 "저장된 override가 없으면 기본값을 채워
   // 보여주기" 위해 필요하다 — 여러 줄짜리 긴 지시문이라 placeholder로는 보여줄 수 없다.
@@ -587,11 +1625,27 @@ function registerIpc() {
     return { path: res.filePath };
   });
 
+  // 학습 노트 Word 내보내기. 렌더러는 내용(메모·요약과 표시용 이름)만 보내고 경로는 보내지 않는다.
+  // 문서를 먼저 만든 뒤에 저장 창을 띄운다 — 만들다 실패하거나 취소하면 파일이 생기지 않는다.
+  ipcMain.handle('study:export-word', async (e, data) => {
+    const payload = studyExport.normalize(data);
+    const docx = await studyExport.render(payload);
+    if (e.sender.isDestroyed()) return { canceled: true };
+    const options = {
+      defaultPath: studyExport.defaultFileName(payload),
+      filters: [{ name: 'Word 문서', extensions: ['docx'] }],
+    };
+    const win = BrowserWindow.fromWebContents(e.sender);
+    const res = await (win ? dialog.showSaveDialog(win, options) : dialog.showSaveDialog(options));
+    if (res.canceled || !res.filePath) return { canceled: true };
+    return { canceled: false, path: await studyExport.write(res.filePath, docx) };
+  });
+
   // PDF 우클릭 메뉴. 렌더러가 "선택이 있는가 / 이 좌표에 마커가 있는가"만 알려주고,
   // 메뉴 구성은 메인이 한다(렌더러가 임의 메뉴를 띄우지 못하게).
   // 복사는 반드시 role:'copy' — clipboard.writeText로 직접 쓰면 pdf.js textLayer의
   // copy 핸들러(유니코드 정규화)를 건너뛰어 깨진 텍스트가 들어간다.
-  ipcMain.handle('ui:pdf-context-menu', (e, { hasSelection, hasMarker, hasDoc, canMirror } = {}) => {
+  ipcMain.handle('ui:pdf-context-menu', (e, { hasSelection, hasMarker, hasDoc, canMirror, canCite } = {}) => {
     const win = BrowserWindow.fromWebContents(e.sender);
     if (!win) return null;
 
@@ -607,6 +1661,10 @@ function registerIpc() {
         submenu: HIGHLIGHT_COLORS.map((c) => ({ label: c.label, click: () => pick(`highlight:${c.color}`) })),
       });
       tpl.push({ label: '밑줄', click: () => pick('underline') });
+      if (canCite === true) {
+        tpl.push({ type: 'separator' });
+        tpl.push({ label: '페이지 메모에 인용', click: () => pick('cite') });
+      }
     }
     if (hasMarker) {
       if (tpl.length) tpl.push({ type: 'separator' });
@@ -630,6 +1688,7 @@ function registerIpc() {
       menu.popup({ window: win, callback: () => setTimeout(() => settle(null), 0) });
     });
   });
+  return importProjectArchive;
 }
 
 // Finder에서 연 파일을 놓을 자리가 없을 때, 렌더러가 새 창을 청하는 통로.
@@ -652,13 +1711,19 @@ function registerOpenInNewWindow(createWindow) {
 function cancelTranslation() {
   jobs.cancelAll(); summaryJobs.cancelAll(); memoJobs.cancelAll();
   for (const entry of explanationJobs.values()) entry.job.cancel();
+  chat?.cancelAll();
+  localModel.stop();
 }
 
 // 특정 창이 파괴될 때 그 창의 작업만 취소한다(main.js의 webContents 'destroyed' 훅에서 호출).
 // 창이 사라질 때 호출. 파일 목록도 함께 지운다 — 남겨 두면 다음에 같은 id를 받은 창이
 // 남의 파일 경로를 메뉴에 달고 시작한다.
 function cancelForWebContents(wcId) {
+  windowPapers.delete(wcId);
+  windowPdfPaths.delete(wcId);
   explanationJobs.get(wcId)?.job.cancel();
+  chat?.cancelForWebContents(wcId);
+  for (const [token, entry] of paperTokens) if (entry.wcId === wcId) paperTokens.delete(token);
   jobs.cancel(wcId); summaryJobs.cancel(wcId); memoJobs.cancel(wcId);
   openFiles.clear(wcId);
 }

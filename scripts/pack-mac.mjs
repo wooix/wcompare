@@ -1,9 +1,10 @@
 // scripts/pack-mac.mjs — 의존성 없는 로컬 개발용 macOS .app 어셈블러.
 // 프리빌트 node_modules/electron/dist/Electron.app 을 복제 → 실행 파일 rename →
-// 앱 소스(src/main, src/preload, dist, package.json) 주입 → Info.plist 패치 → ad-hoc 서명.
-// 서명/공증/dmg 없음. 런타임 외부 npm 의존성이 없어(esbuild가 dist에 인라인) node_modules는 넣지 않는다.
+// 앱 소스(src/main, src/preload, dist, package.json) 주입 → Info.plist 패치 → 서명.
+// 서명은 기본 ad-hoc, WCOMPARE_SIGN_IDENTITY 를 주면 그 로컬 ID로 서명(5단계 참고). 공증/dmg 없음. 런타임 외부 npm 의존성이 없어(esbuild가 dist에 인라인) node_modules는 넣지 않는다.
 import { execFileSync } from 'node:child_process';
-import { cpSync, rmSync, renameSync, mkdirSync, readFileSync, existsSync } from 'node:fs';
+import { cpSync, rmSync, renameSync, mkdirSync, mkdtempSync, readFileSync, existsSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 
@@ -45,9 +46,43 @@ for (const d of ['src', 'dist', 'resources']) {
   cpSync(path.join(ROOT, d), path.join(APPDIR, d), { recursive: true, filter: (s) => !skip(s) });
 }
 
+// 3.5) 앱 아이콘: resources/wcompare-icon.png → Resources/wcompare.icns (sips + iconutil, 서명 전).
+//      원본은 1254² 투명 여백 안에 타일(x155..1078, y180..1080)이 있어, 중심 (620,630)의
+//      1110px 정사각형으로 잘라 여백을 정규화한 뒤 16~512@2x로 줄인다.
+const ICON_SRC = path.join(ROOT, 'resources', 'wcompare-icon.png');
+const ICON_FILE = `${APP_NAME}.icns`;
+{
+  const tmp = mkdtempSync(path.join(tmpdir(), 'wcompare-icon-'));
+  try {
+    const CROP = 1110, CX = 620, CY = 630;
+    const cropped = path.join(tmp, 'cropped.png');
+    const iconset = path.join(tmp, 'icon.iconset');
+    mkdirSync(iconset);
+    const sips = (args) => execFileSync('sips', args, { stdio: ['ignore', 'ignore', 'inherit'] });
+    // --cropOffset 은 좌상단 기준 (Y, X)
+    sips(['-c', String(CROP), String(CROP), '--cropOffset', String(CY - CROP / 2), String(CX - CROP / 2),
+      ICON_SRC, '--out', cropped]);
+    for (const base of [16, 32, 128, 256, 512]) {
+      for (const scale of [1, 2]) {
+        const px = String(base * scale);
+        const name = `icon_${base}x${base}${scale === 2 ? '@2x' : ''}.png`;
+        sips(['-s', 'format', 'png', '-z', px, px, cropped, '--out', path.join(iconset, name)]);
+      }
+    }
+    execFileSync('iconutil', ['-c', 'icns', iconset, '-o', path.join(RES, ICON_FILE)], { stdio: 'inherit' });
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+  rmSync(path.join(RES, 'electron.icns'), { force: true });
+  // 헤더 브랜드 이미지(app://bundle/wcompare-icon.png)가 dist 빌드 시점과 무관하게 항상 들어가도록.
+  mkdirSync(path.join(APPDIR, 'dist', 'renderer'), { recursive: true });
+  cpSync(ICON_SRC, path.join(APPDIR, 'dist', 'renderer', 'wcompare-icon.png'));
+}
+
 // 4) Info.plist 패치
 const plist = path.join(CONTENTS, 'Info.plist');
 const set = (k, v) => execFileSync('/usr/libexec/PlistBuddy', ['-c', `Set :${k} ${v}`, plist]);
+set('CFBundleIconFile', ICON_FILE);
 set('CFBundleExecutable', APP_NAME);
 set('CFBundleName', APP_NAME);
 set('CFBundleDisplayName', APP_NAME);
@@ -64,6 +99,7 @@ set('CFBundleVersion', pkg.version);
 // Set은 없는 키에 실패하므로 Add를 쓴다. 재빌드에서 중복되지 않게 먼저 지운다.
 const plb = (cmd) => execFileSync('/usr/libexec/PlistBuddy', ['-c', cmd, plist]);
 try { plb('Delete :CFBundleDocumentTypes'); } catch { /* 첫 빌드에는 없다 */ }
+const bundleType = `${BUNDLE_ID}.project-bundle`;
 for (const cmd of [
   'Add :CFBundleDocumentTypes array',
   'Add :CFBundleDocumentTypes:0 dict',
@@ -74,10 +110,60 @@ for (const cmd of [
   'Add :CFBundleDocumentTypes:0:LSItemContentTypes:0 string com.adobe.pdf',
   'Add :CFBundleDocumentTypes:0:CFBundleTypeExtensions array',
   'Add :CFBundleDocumentTypes:0:CFBundleTypeExtensions:0 string pdf',
+  'Add :CFBundleDocumentTypes:1 dict',
+  'Add :CFBundleDocumentTypes:1:CFBundleTypeName string wcompare Project Bundle',
+  'Add :CFBundleDocumentTypes:1:CFBundleTypeRole string Viewer',
+  'Add :CFBundleDocumentTypes:1:LSHandlerRank string Owner',
+  'Add :CFBundleDocumentTypes:1:LSItemContentTypes array',
+  `Add :CFBundleDocumentTypes:1:LSItemContentTypes:0 string ${bundleType}`,
+  // PowerPoint(.pptx·.ppt)도 "다음으로 열기"에 나타나게 한다. LSHandlerRank=Alternate: 열 수는 있지만
+  // 기본 앱 후보로 나서지 않는다 — Keynote·PowerPoint의 연결을 가로채지 않는다. UTI는 시스템이 이미
+  // 선언한 것을 가리킬 뿐이라 UTImportedTypeDeclarations는 두지 않는다.
+  'Add :CFBundleDocumentTypes:2 dict',
+  'Add :CFBundleDocumentTypes:2:CFBundleTypeName string PowerPoint Presentation',
+  'Add :CFBundleDocumentTypes:2:CFBundleTypeRole string Viewer',
+  'Add :CFBundleDocumentTypes:2:LSHandlerRank string Alternate',
+  'Add :CFBundleDocumentTypes:2:LSItemContentTypes array',
+  'Add :CFBundleDocumentTypes:2:LSItemContentTypes:0 string org.openxmlformats.presentationml.presentation',
+  'Add :CFBundleDocumentTypes:2:LSItemContentTypes:1 string com.microsoft.powerpoint.ppt',
+  'Add :CFBundleDocumentTypes:2:CFBundleTypeExtensions array',
+  'Add :CFBundleDocumentTypes:2:CFBundleTypeExtensions:0 string pptx',
+  'Add :CFBundleDocumentTypes:2:CFBundleTypeExtensions:1 string ppt',
+  'Add :UTExportedTypeDeclarations array',
+  'Add :UTExportedTypeDeclarations:0 dict',
+  `Add :UTExportedTypeDeclarations:0:UTTypeIdentifier string ${bundleType}`,
+  'Add :UTExportedTypeDeclarations:0:UTTypeDescription string wcompare Project Bundle',
+  'Add :UTExportedTypeDeclarations:0:UTTypeConformsTo array',
+  'Add :UTExportedTypeDeclarations:0:UTTypeConformsTo:0 string public.data',
+  'Add :UTExportedTypeDeclarations:0:UTTypeConformsTo:1 string public.content',
+  'Add :UTExportedTypeDeclarations:0:UTTypeTagSpecification dict',
+  'Add :UTExportedTypeDeclarations:0:UTTypeTagSpecification:public.filename-extension array',
+  'Add :UTExportedTypeDeclarations:0:UTTypeTagSpecification:public.filename-extension:0 string wcbundle',
 ]) plb(cmd);
 
-// 5) ad-hoc 재서명 (arm64는 유효 서명 없으면 실행 차단; 번들 수정으로 기존 서명이 깨졌음)
-execFileSync('codesign', ['--force', '--deep', '--sign', '-', APP], { stdio: 'inherit' });
+// Apple Events 사용 사유. 이 문자열이 없으면 macOS가 Chrome 자동화 동의 창을 띄우지 않고
+// 요청을 조용히 거부한다(-1743). Set은 없는 키에 실패하므로 지우고 Add 한다.
+try { plb('Delete :NSAppleEventsUsageDescription'); } catch { /* 기본 plist에는 없다 */ }
+plb('Add :NSAppleEventsUsageDescription string '
+  + 'wcompare가 저장된 영상을 PDF 오른쪽에 나란히 열기 위해 Google Chrome을 제어합니다.');
+
+// 5) 재서명 (arm64는 유효 서명 없으면 실행 차단; 번들 수정으로 기존 서명이 깨졌음)
+//    기본은 ad-hoc('-'). ad-hoc 서명의 designated requirement는 cdhash에 묶여 빌드마다 바뀌므로
+//    macOS TCC(파일/폴더·Google Drive 접근 등) 동의가 재빌드할 때마다 무효가 된다.
+//    WCOMPARE_SIGN_IDENTITY 에 키체인의 서명 ID(인증서 이름 또는 SHA-1 해시)를 주면 그 ID로 서명해
+//    DR이 번들 ID + 인증서에 고정되어 동의가 유지된다. ID는 자동으로 고르지 않는다 —
+//    명시한 값만 쓰고, 없거나 '-' 이면 ad-hoc. 서명/검증 실패는 예외로 빌드를 중단시킨다.
+const SIGN_IDENTITY = (process.env.WCOMPARE_SIGN_IDENTITY || '').trim() || '-';
+const AD_HOC = SIGN_IDENTITY === '-';
+try {
+  execFileSync('codesign', ['--force', '--deep', '--sign', SIGN_IDENTITY, APP], { stdio: 'inherit' });
+  execFileSync('codesign', ['--verify', '--deep', '--strict', APP], { stdio: 'inherit' });
+} catch (err) {
+  console.error(`[pack-mac] FAIL — codesign (${AD_HOC ? 'ad-hoc' : `identity "${SIGN_IDENTITY}"`}): ${err.message}`);
+  if (!AD_HOC) console.error('[pack-mac] 사용 가능한 ID 확인: security find-identity -v -p codesigning');
+  process.exit(1);
+}
+console.log(`[pack-mac] signed (${AD_HOC ? 'ad-hoc' : SIGN_IDENTITY}), verify ok`);
 
 // 6) 자가검증: 메인 프로세스 require 그래프가 번들 안에서 전부 해소되는지 정적 추적.
 //    (누락 모듈은 Electron 실행 시 GUI 다이얼로그 크래시로만 드러나 놓치기 쉬움 → 빌드 시점에 차단)

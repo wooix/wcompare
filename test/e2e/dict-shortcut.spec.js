@@ -1,8 +1,8 @@
-// test/e2e/dict-shortcut.spec.js — 사전 외부앱 위임(diff 모드):
-// Dict OFF 게이트 / ON 시 1회 트리거 / 같은 선택 중복 전송 방지.
-// 실제 osascript·외부 앱은 부르지 않는다(WCOMPARE_DICT_FAKE로 main이 성공만 흉내).
-// 호출 횟수는 렌더러 훅 window.__wc.dictCalls()로 센다 — contextBridge 객체는 동결되어
-// 페이지에서 window.wcompare.dict.external을 스텁으로 덮어쓸 수 없기 때문(접근 방식 명시).
+// test/e2e/dict-shortcut.spec.js — macOS 사전 앱 조회(diff 모드):
+// Dict OFF 게이트 / ON 시 1회 조회 / 같은 선택 중복 전송 방지 / 검증된 dict:// URL / 비단어 거절.
+// 실제 사전 앱은 띄우지 않는다(WCOMPARE_DICT_FAKE로 main이 URL 열기만 흉내 — 검증·URL 조립은 실제 코드).
+// 호출 횟수·결과는 렌더러 훅 window.__wc.dictCalls()/dictLast()로 본다 — contextBridge 객체는 동결되어
+// 페이지에서 window.wcompare.dict.lookup을 스텁으로 덮어쓸 수 없기 때문(접근 방식 명시).
 const { test, expect, _electron: electron } = require('@playwright/test');
 const path = require('node:path');
 const os = require('node:os');
@@ -18,7 +18,8 @@ const ENV = { ...process.env, WCOMPARE_DICT_FAKE: '1' };
 
 // 3행·5행 모두 정확히 "apple" — 서로 다른 선택 이벤트가 같은 텍스트를 내므로
 // lastSent 중복 방지 로직을 실제로 밟게 된다(단순 no-op 이벤트가 아니라).
-const MD_LEFT = ['# Dict test', '', 'apple', '', 'apple'].join('\n');
+// 7행은 한글(비단어), 9행은 URL처럼 보이는 텍스트 — main이 not-word로 거절해야 한다.
+const MD_LEFT = ['# Dict test', '', 'apple', '', 'apple', '', '사과 한 개', '', 'https://example.com/a?b=c'].join('\n');
 
 function tmpMd(body) {
   const p = path.join(os.tmpdir(), `wc-dictx-${Date.now()}-${Math.random().toString(36).slice(2)}.md`);
@@ -52,7 +53,7 @@ async function launch() {
   return { app, win, files: [a, b] };
 }
 
-test('Dict OFF에서는 텍스트를 선택해도 external을 호출하지 않는다', async () => {
+test('Dict OFF에서는 텍스트를 선택해도 사전을 호출하지 않는다', async () => {
   const { app, win, files } = await launch();
   await setDict(win, false);
 
@@ -64,18 +65,41 @@ test('Dict OFF에서는 텍스트를 선택해도 external을 호출하지 않�
   files.forEach((f) => fs.rmSync(f, { force: true }));
 });
 
-test('Dict ON에서 선택하면 external 1회, 같은 선택 반복은 추가 호출이 없다', async () => {
+test('Dict ON에서 선택하면 사전 조회 1회, 같은 선택 반복은 추가 호출이 없다', async () => {
   const { app, win, files } = await launch();
   await setDict(win, true);
 
-  // ② 첫 선택 → 1회 호출
+  // ② 첫 선택 → 1회 호출, 선택 텍스트가 검증된 dict:// URL로 조립된다
   await selectLine(win, 3);
   await win.waitForFunction(() => window.__wc.dictCalls() === 1, null, { timeout: 8000 });
+  await win.waitForFunction(() => window.__wc.dictLast() !== null, null, { timeout: 8000 });
+  expect(await win.evaluate(() => window.__wc.dictLast()))
+    .toEqual({ ok: true, word: 'apple', url: 'dict://apple' });
 
   // ③ 같은 텍스트("apple")를 다른 행에서 다시 선택 → lastSent 중복 방지로 추가 호출 없음
   await selectLine(win, 5);
   await win.waitForTimeout(700);
   expect(await dictCalls(win)).toBe(1);
+
+  await app.close();
+  files.forEach((f) => fs.rmSync(f, { force: true }));
+});
+
+test('영어 단어가 아닌 선택(한글·URL)은 main이 not-word로 거절한다', async () => {
+  const { app, win, files } = await launch();
+  await setDict(win, true);
+
+  for (const [line, calls] of [[7, 1], [9, 2]]) {
+    await selectLine(win, line);
+    await win.waitForFunction((n) => window.__wc.dictCalls() === n, calls, { timeout: 8000 });
+    await win.waitForFunction(() => window.__wc.dictLast()?.ok === false, null, { timeout: 8000 });
+    expect(await win.evaluate(() => window.__wc.dictLast())).toEqual({ ok: false, code: 'not-word' });
+  }
+
+  // 거절 뒤에도 정상 단어는 다시 조회된다
+  await selectLine(win, 3);
+  await win.waitForFunction(() => window.__wc.dictLast()?.ok === true, null, { timeout: 8000 });
+  expect((await win.evaluate(() => window.__wc.dictLast())).url).toBe('dict://apple');
 
   await app.close();
   files.forEach((f) => fs.rmSync(f, { force: true }));

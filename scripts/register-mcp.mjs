@@ -10,8 +10,8 @@ const bridge = path.join(app, 'Contents/Resources/app/dist/mcp/server.cjs');
 if (!fs.existsSync(executable) || !fs.existsSync(bridge)) throw new Error('MCP 지원 wcompare 앱을 먼저 설치하세요.');
 const codex = summary.resolveEngineBin('codex');
 if (!codex) throw new Error('Codex CLI를 찾지 못했습니다.');
-execFileSync(codex, ['mcp', 'add', 'wcompare', '--env', 'ELECTRON_RUN_AS_NODE=1',
-  '--env', `WCOMPARE_APP=${app}`, '--', executable, bridge], { stdio: 'inherit' });
+execFileSync(codex, ['mcp', 'add', 'wcompare',
+  '--env', `WCOMPARE_APP=${app}`, '--', process.execPath, bridge], { stdio: 'inherit' });
 
 const config = path.join(process.env.CODEX_HOME || path.join(os.homedir(), '.codex'), 'config.toml');
 const original = fs.readFileSync(config, 'utf8');

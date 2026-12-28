@@ -4,6 +4,7 @@ const { test, expect, _electron: electron } = require('@playwright/test');
 const path = require('node:path');
 const os = require('node:os');
 const fs = require('node:fs');
+const crypto = require('node:crypto');
 const { makePdf } = require('../helpers/makePdf.js');
 
 const MAIN = path.join(__dirname, '..', '..', 'src', 'main', 'main.js');
@@ -13,7 +14,18 @@ const MAIN = path.join(__dirname, '..', '..', 'src', 'main', 'main.js');
 // 요약 패널이 열린 채로 시작해 pane 폭이 달라지고, 배율·스크롤을 재는 테스트가 실행 순서에 따라 흔들린다.
 const USER_DATA = fs.mkdtempSync(path.join(os.tmpdir(), 'wc-ud-'));
 // The fixture invokes an agy-style transpaper stub, independent of the app default.
-fs.writeFileSync(path.join(USER_DATA, 'settings.json'), JSON.stringify({ translate: { engine: 'agy' }, storageDir: path.join(USER_DATA, 'storage') }));
+fs.writeFileSync(path.join(USER_DATA, 'settings.json'), JSON.stringify({ translate: { engine: 'agy' }, workspaceDir: path.join(USER_DATA, 'storage') }));
+test.beforeEach(() => fs.rmSync(path.join(USER_DATA, 'storage'), { recursive: true, force: true }));
+// 번역본은 작업 폴더의 프로젝트 폴더(<이름>.wcproj/stash/<해시>/translation)에 저장된다.
+// 같은 논문의 프로젝트 폴더가 여럿일 수 있어 실제로 있는 파일을 모두 돌려준다.
+const storedTranslations = (storage, source) => {
+  const hash = crypto.createHash('sha256').update(fs.readFileSync(source)).digest('hex');
+  let names = [];
+  try { names = fs.readdirSync(storage); } catch { /* 작업 폴더가 아직 없다 */ }
+  return names.filter(name => name.endsWith('.wcproj'))
+    .map(name => path.join(storage, name, 'stash', hash, 'translation', 'paper.ko.pdf'))
+    .filter(file => fs.existsSync(file));
+};
 const leftC = '.pdf-pane[data-side=left] .pdf-container';
 const rightC = '.pdf-pane[data-side=right] .pdf-container';
 
@@ -109,8 +121,7 @@ test('번역하면 결과가 반대편 pane에 열린다', async () => {
     () => /L 1\/5\s+R 1\/5/.test(document.getElementById('pdf-status').textContent || ''),
     null, { timeout: 10000 },
   );
-  // 번역본이 원본 옆에 .ko.pdf 로 저장된다
-  expect(fs.existsSync(path.join(dir, 'paper.ko.pdf'))).toBe(true);
+  expect(storedTranslations(path.join(USER_DATA, 'storage'), path.join(dir, 'paper.pdf'))).not.toHaveLength(0);
   // 양쪽이 다 찼으므로 버튼은 다시 비활성
   await expect(win.locator('#btn-translate')).toBeDisabled();
 
@@ -122,7 +133,7 @@ test('Codex direct PDF: no transpaper, model gpt-6-astra, generated PDF opens on
  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'wc-codex-direct-ui-'));
  const src=path.join(dir,'paper.pdf'),profile=path.join(dir,'profile'),bin=path.join(dir,'codex');
  fs.mkdirSync(profile);fs.writeFileSync(src,makePdf(2));
- fs.writeFileSync(path.join(profile,'settings.json'),JSON.stringify({translate:{engine:'codex'},storageDir:path.join(dir,'storage')}));
+ fs.writeFileSync(path.join(profile,'settings.json'),JSON.stringify({translate:{engine:'codex'},workspaceDir:path.join(dir,'storage')}));
  fs.writeFileSync(bin,`#!${process.execPath}\nlet text='';process.stdin.on('data',d=>text+=d);process.stdin.on('end',()=>{require('fs').writeFileSync(process.env.LOG,JSON.stringify({args:process.argv.slice(2),text}));setTimeout(()=>require('fs').writeFileSync('translated.pdf',Buffer.from(process.env.RESULT,'base64')),800);});`,{mode:0o755});
  const app=await electron.launch({args:[MAIN,'--user-data-dir='+profile,src],env:{...process.env,WCOMPARE_CODEX:bin,WCOMPARE_TRANSPAPER:'/missing/transpaper',LOG:path.join(dir,'log'),RESULT:makePdf(2,{lines:2}).toString('base64')}});
  try{
@@ -131,6 +142,6 @@ test('Codex direct PDF: no transpaper, model gpt-6-astra, generated PDF opens on
  await expect(win.locator('.pdf-pane[data-side=right] .pdf-busy')).toContainText('PDF 전체');
  await win.waitForSelector(`${rightC} canvas`,{timeout:15000});
  const log=JSON.parse(fs.readFileSync(path.join(dir,'log')));expect(log.args).toContain('gpt-6-astra');expect(log.text).toContain('원본과 동일한 형태');
- expect(fs.existsSync(path.join(dir,'paper.ko.pdf'))).toBe(true);
+ expect(storedTranslations(path.join(dir,'storage'),src)).not.toHaveLength(0);
  }finally{await app.close();fs.rmSync(dir,{recursive:true,force:true});}
 });

@@ -131,7 +131,8 @@ async function renderChapter(id) {
     <section class="chapter-close">${guideBox(current.guide, id, true)}
       <div class="chapter-end-actions"><button class="mark-read ${state.read.includes(id) ? 'done' : ''}" id="mark-read">
         ${state.read.includes(id) ? '✓ 읽은 장으로 표시됨' : '✓ 이 장을 읽었어요'}</button>
-        ${next ? `<a class="next-chapter" href="#${next.id}"><small>다음 이야기 · ${index + 2}장</small><span>${escapeHTML(next.label)} →</span></a>` : '<a class="next-chapter" href="#start"><span>전체 흐름 다시 보기 →</span></a>'}
+        ${next ? `<a class="next-chapter" href="#${next.id}"><small>다음 이야기 · ${index + 2}장</small><span>${escapeHTML(next.label)} →</span></a>` : book.supplement ? `<a class="next-chapter" href="#supplement"><span>${escapeHTML(book.supplement.title)} →</span></a>`
+          : '<a class="next-chapter" href="#start"><span>전체 흐름 다시 보기 →</span></a>'}
       </div></section>
     <nav class="chapter-nav"><a href="#${previous?.id || 'start'}">← ${previous ? '이전 장' : '읽기 안내'}</a>
       <button class="quiet" data-panel="map">전체 연구 지도 ↗</button><a href="#${id}">이 장의 처음 ↑</a></nav>`;
@@ -156,6 +157,23 @@ async function route() {
 
 async function renderRoute() {
   const requested = decodeURIComponent(location.hash.slice(1) || 'start');
+  if (requested === 'supplement' && book.supplement) {
+    ++renderNumber;
+    chapter = 'supplement';
+    $('#reader').innerHTML = `<article class="paper-content paper-supplement" id="supplement">
+      <header class="chapter-head"><h1>${escapeHTML(book.supplement.title)}</h1></header>
+      ${book.supplement.html}</article>
+      <nav class="chapter-nav"><a href="#${mainChapters().at(-1).id}">← 마지막 장</a></nav>`;
+    $('#breadcrumb').textContent = book.supplement.title;
+    document.title = `${book.supplement.title} · ${book.shortTitle}`;
+    renderToc();
+    contextLinks(chapter);
+    await enhance($('#reader'));
+    closeMenu();
+    window.scrollTo({ top: 0, behavior: 'instant' });
+    onScroll();
+    return;
+  }
   if (['about', 'glossary', 'map', 'references', 'terminology', 'highlights', 'library'].includes(requested) || requested.startsWith('A') || requested.startsWith('bib.')) {
     if (!$('#reader .cover, #reader .chapter-head')) {
       $('#reader').innerHTML = await renderCover();
@@ -215,6 +233,7 @@ async function showOriginals(root = $('#reader')) {
     block.className = 'original-inline';
     block.lang = 'en';
     block.innerHTML = originals[node.dataset.trid].html;
+    window.PaperMath?.original(block, node.dataset.trid, node.textContent);
     node.after(block);
   }
 }
@@ -247,6 +266,7 @@ async function openSource(id) {
   $('#panel-title').textContent = '영어 원문 대조';
   $('#panel-label').textContent = 'ORIGINAL TEXT · 원문 그대로';
   $('#panel-content').innerHTML = `<div class="original-card" lang="en">${original.html}</div>${sourceLink(original.source)}`;
+  window.PaperMath?.original($('#panel-content'), id, $('[data-trid="' + CSS.escape(id) + '"]')?.textContent || '');
   showPanel();
 }
 
@@ -387,6 +407,7 @@ function handleError(error) {
 
 async function init() {
   book = await data('book.json');
+  await window.PaperMath?.init(data);
   storageKey = 'paper-reader-state-v1:' + book.id;
   try { state = { ...state, ...JSON.parse(localStorage.getItem(storageKey) || '{}') }; } catch {}
   fillFrame();

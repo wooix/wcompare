@@ -1,0 +1,63 @@
+/* src/renderer/readingTools.css — PDF 툴바의 Done · 동영상 버튼과 동영상 링크 다이얼로그.
+   색은 테마 변수만 쓴다(밝은/어두운 테마 공통). 버튼 라벨·폭은 상태와 무관하게 고정이라 툴바가 다시 흐르지 않는다. */
+body #toolbar #btn-done { margin-left: 3px; font-weight: 600; }
+body #toolbar #btn-video { position: relative; margin-right: 3px; }
+body #toolbar #btn-done.on {
+  background: color-mix(in srgb, #2fa866 24%, transparent);
+  border-color: color-mix(in srgb, #2fa866 60%, transparent);
+  color: var(--fg);
+}
+body #toolbar #btn-done.on:hover { background: color-mix(in srgb, #2fa866 36%, transparent); }
+/* 저장된 링크가 있으면 점 하나 — 절대 위치라 버튼 폭은 그대로다 */
+body #toolbar #btn-video.has-url::after {
+  content: '';
+  position: absolute;
+  top: 4px;
+  right: 3px;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+
+body #video-dialog {
+  width: min(440px, calc(100vw - 40px));
+  box-sizing: border-box;
+  padding: 20px 22px 18px;
+  border-radius: 14px;
+  font: 13px/1.55 -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+}
+#video-form { display: grid; gap: 10px; margin: 0; }
+.video-title { margin: 0; font-size: 16px; font-weight: 700; color: var(--fg-strong); }
+.video-desc { margin: 0; color: var(--fg-subtle); font-size: 12px; }
+.video-label { margin-top: 2px; font-size: 12px; font-weight: 600; color: var(--fg-muted); }
+body #video-dialog #video-url {
+  width: 100%;
+  min-height: 34px;
+  box-sizing: border-box;
+  padding: 7px 10px;
+  border-radius: 8px;
+  font: inherit;
+}
+body #video-dialog #video-url[aria-invalid="true"] { border-color: var(--danger); }
+body #video-dialog #video-url:read-only { opacity: 0.6; }
+/* 높이를 미리 잡아 두어 오류가 떠도 버튼 줄이 밀리지 않는다 */
+.video-msg { margin: 0; min-height: 18px; color: var(--danger); font-size: 12px; overflow-wrap: anywhere; }
+.video-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; }
+body #video-dialog .video-actions button {
+  margin: 0;
+  min-height: 32px;
+  padding: 6px 12px;
+  border: 1px solid var(--border-soft);
+  border-radius: 8px;
+  white-space: nowrap;
+}
+body #video-dialog .video-actions button:disabled { opacity: 0.45; cursor: default; }
+body #video-dialog #video-clear { margin-right: auto; color: var(--fg-subtle); }
+body #video-dialog #video-save {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-fg, #fff);
+  font-weight: 600;
+}
+body #video-dialog #video-save:hover:not(:disabled) { background: var(--accent-hover); border-color: var(--accent-hover); }

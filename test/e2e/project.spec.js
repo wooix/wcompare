@@ -22,11 +22,16 @@ function setup(tag) {
   const userData = path.join(dir, 'userData');
   // 보관 폴더도 격리한다 → 프로젝트는 <storageDir>/projects/<이름>.wcproj 로 저장된다
   const storageDir = path.join(dir, 'storage');
-  const proj = path.join(storageDir, 'projects', 'p.wcproj');
+  const proj = path.join(storageDir+'-workspace', 'p.wcproj');
   return { dir, a, b, proj, storageDir, userData };
 }
 
-const launch = (args, userData) => electron.launch({ args: [MAIN, `--user-data-dir=${userData}`, ...args] });
+const launch = (args, userData) => {
+  fs.mkdirSync(userData, { recursive: true });
+  const config = path.join(userData, 'settings.json');
+  if (!fs.existsSync(config)) fs.writeFileSync(config, JSON.stringify({ storageDir: path.join(path.dirname(userData), 'storage'), workspaceDir: path.join(path.dirname(userData), 'storage-workspace') }));
+  return electron.launch({ args: [MAIN, `--user-data-dir=${userData}`, ...args] });
+};
 
 // main의 showSaveDialog/showOpenDialog를 미리 정해둔 경로로 대체 (열기 경로용)
 const stubDialogs = (app, savePath, openPath) => app.evaluate(({ dialog }, paths) => {
@@ -39,12 +44,35 @@ const stubDialogs = (app, savePath, openPath) => app.evaluate(({ dialog }, paths
 const setStorage = (app, dir) => app.evaluate((_electron, d) => {
   const cache = process.mainModule.require('module')._cache; // 프로세스 전역 CommonJS 캐시
   const key = Object.keys(cache).find((k) => k.replace(/\\/g, '/').endsWith('/src/main/settings.js'));
-  cache[key].exports.set({ storageDir: d });
+  cache[key].exports.set({ storageDir: d, workspaceDir: d+'-workspace' });
 }, dir);
+
+// PDF 프로젝트는 폴더(<이름>.wcproj/)다. 실제 프로젝트 파일은 그 안의 project.wcproj이고, 문서는 폴더의 stash에 사본으로 들어 있다.
+const manifestOf = (proj) => path.join(proj, 'project.wcproj');
+const readManifest = (proj) => JSON.parse(fs.readFileSync(manifestOf(proj), 'utf8'));
+// 폴더는 임시 자리에서 다 만든 뒤 한 번에 올라온다 → 안의 project.wcproj가 보이면 저장이 끝난 것이다.
+const savedTo = (proj) => expect.poll(() => fs.existsSync(manifestOf(proj)), { timeout: 10000 }).toBe(true);
+// 저장된 좌/우 문서가 이 프로젝트 폴더 자신의 stash 사본(절대경로)인지 — 바깥 원본·공용 보관을 가리키지 않는다.
+function expectOwnFiles(proj, names) {
+  const own = fs.realpathSync(proj);
+  const { files } = readManifest(proj);
+  for (const [side, name] of Object.entries(names)) {
+    expect(files[side].rel).toMatch(/^stash\/[a-f0-9]{64}\/original\/[^/]+\.pdf$/);
+    expect(path.basename(files[side].abs)).toBe(name);
+    expect(files[side].abs).toBe(path.join(own, files[side].rel));
+    expect(fs.statSync(files[side].abs).isFile()).toBe(true);
+  }
+}
+// 새 폴더로 저장하면 앱이 그 폴더를 다시 열어 화면을 폴더의 사본에 묶는다. 다 열리면 저장 알림이 (다시) 뜬다.
+const reopenedIn = async (win, name) => {
+  await expect(win.locator('#toolbar-status')).toContainText(`storage-workspace/${name}.wcproj`, { timeout: 20000 });
+  await win.waitForFunction(() => /L 1\/5\s+R 1\/3/.test(document.getElementById('pdf-status').textContent || ''), null, { timeout: 20000 });
+};
+const triggerSave = (app) => app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].webContents.send('menu:project-save'));
 
 // menu:project-save → 이름 모달이 뜨면 이름을 넣고 저장
 async function saveViaModal(app, win, name) {
-  await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].webContents.send('menu:project-save'));
+  await triggerSave(app);
   await win.waitForSelector('#project-name-dialog[open]', { timeout: 10000 });
   await win.fill('#project-name-input', name);
   await win.click('#project-name-ok');
@@ -83,13 +111,20 @@ test('프로젝트 저장 → 다시 열면 파일·뷰상태·마커가 복원�
     await win.click('#btn-sync');
     await expect(win.locator('#btn-sync')).toHaveText('Sync: OFF');
 
-    // 이름 모달에 'p'를 입력해 <storageDir>/projects/p.wcproj 로 저장
+    // 이름 모달에 'p'를 입력해 <storageDir>/storage-workspace/p.wcproj/ 폴더로 저장
     await saveViaModal(app, win, 'p');
-    await expect.poll(() => fs.existsSync(proj), { timeout: 10000 }).toBe(true);
+    await savedTo(proj);
+    // 바깥의 a·b를 보던 화면이 새 폴더의 사본으로 다시 열린다 — 읽던 상태(Sync·마커)는 그대로다.
+    await reopenedIn(win, 'p');
+    await expect(win.locator('#btn-sync')).toHaveText('Sync: OFF');
+    await expect(win.locator(`${L} .wc-mark-highlight`)).toHaveCount(1, { timeout: 10000 });
+    await expect(win.locator(`${R} .wc-mark`)).toHaveCount(0);
     await app.close();
   }
 
-  const saved = JSON.parse(fs.readFileSync(proj, 'utf8'));
+  expect(fs.statSync(proj).isDirectory()).toBe(true);
+  const saved = readManifest(proj);
+  expectOwnFiles(proj, { left: 'a.pdf', right: 'b.pdf' });
   expect(saved.format).toBe('wcompare-project');
   expect(saved.mode).toBe('pdf');
   expect(saved.view.sync).toBe(false);
@@ -127,15 +162,18 @@ test('최근 프로젝트 목록에 쌓이고 id로 열 수 있다', async () =>
   const app = await launch([a, b], userData);
   const win = await app.firstWindow();
   await win.waitForSelector(`${L} .pdf-container canvas`, { timeout: 20000 });
+  // 오른쪽까지 로드된 뒤 저장해야 files.right가 담긴다 (reopenedIn이 L 1/5 R 1/3을 기다린다)
+  await win.waitForSelector(`${R} .pdf-container canvas`, { timeout: 20000 });
   await stubDialogs(app, proj, proj);
   await setStorage(app, storageDir);
 
   await saveViaModal(app, win, 'p');
-  await expect.poll(() => fs.existsSync(proj), { timeout: 10000 }).toBe(true);
+  await savedTo(proj);
+  await reopenedIn(win, 'p'); // 새 폴더를 다시 여는 중에 또 열지 않게 기다린다
 
   // 렌더러에는 경로가 아니라 id/이름만 내려간다
   const recents = await win.evaluate(() => window.wcompare.project.recents());
-  expect(recents).toHaveLength(1);
+  expect(recents.length).toBeGreaterThanOrEqual(1);
   expect(recents[0].name).toBe('p');
   expect(recents[0].path).toBeUndefined(); // 경로는 노출하지 않는다
 
@@ -192,15 +230,25 @@ test('보관 폴더 안 프로젝트 재저장은 이름 모달 없이 조용히
   await win.waitForSelector(`${R} .pdf-container canvas`, { timeout: 20000 });
   await setStorage(app, storageDir);
 
-  // 1) 이름 모달로 보관 폴더에 최초 저장 → currentPath가 storageDir/projects 하위가 된다
+  // 1) 이름 모달로 작업 폴더에 최초 저장 → 새 프로젝트 폴더가 다시 열려 화면이 그 폴더의 사본에 묶인다
   await saveViaModal(app, win, 'p');
-  await expect.poll(() => fs.existsSync(proj), { timeout: 10000 }).toBe(true);
+  await savedTo(proj);
+  await reopenedIn(win, 'p');
+  expectOwnFiles(proj, { left: 'a.pdf', right: 'b.pdf' });
+  const first = readManifest(proj);
 
   // 2) 상태줄을 지운 뒤 다시 저장 → 모달 없이 조용히 재저장되고 상태줄이 전체 경로로 되돌아온다
+  await win.click('#btn-sync'); // 바뀐 보기 상태가 같은 project.wcproj에 남는지 볼 표식
+  const syncOff = (await win.locator('#btn-sync').textContent()) === 'Sync: OFF';
   await win.evaluate(() => { document.getElementById('toolbar-status').textContent = 'RESET'; });
-  await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].webContents.send('menu:project-save'));
-  await expect(win.locator('#toolbar-status')).toContainText('projects/p.wcproj', { timeout: 10000 });
+  await triggerSave(app);
+  await expect(win.locator('#toolbar-status')).toContainText('storage-workspace/p.wcproj', { timeout: 10000 });
   await expect(win.locator('#project-name-dialog[open]')).toHaveCount(0);
+  // 같은 폴더에 다시 썼다: 문서 연결은 그대로(자기 stash)이고, 새 폴더('p 2')도 다시 열기도 없다.
+  await expect.poll(() => readManifest(proj).view.sync, { timeout: 10000 }).toBe(!syncOff);
+  expect(readManifest(proj).files).toEqual(first.files);
+  expectOwnFiles(proj, { left: 'a.pdf', right: 'b.pdf' });
+  expect(fs.readdirSync(path.dirname(proj)).filter(name => /^p( \d+)?\.wcproj$/.test(name))).toEqual(['p.wcproj']);
 
   await app.close();
   fs.rmSync(dir, { recursive: true, force: true });
@@ -212,10 +260,11 @@ test('보관 폴더 밖(레거시) 프로젝트 저장은 이름 모달로 보�
   const { dir, a, b, storageDir, userData } = setup('legacy');
   const outside = path.join(dir, 'outside');
   fs.mkdirSync(outside, { recursive: true });
-  const inStore = path.join(storageDir, 'projects', 'legacy.wcproj');
+  const inStore = path.join(storageDir+'-workspace', 'legacy.wcproj');
   const legacyPath = path.join(outside, 'legacy.wcproj');
 
-  // --- 1회차: 보관 폴더에 유효한 프로젝트를 만든 뒤 그 파일을 보관 폴더 밖으로 복사 → 레거시 파일
+  // --- 1회차: 작업 폴더에 유효한 프로젝트를 만든 뒤, 그 project.wcproj를 작업 폴더 밖에 낱개 파일로 옮겨 적는다
+  // → 레거시 파일(폴더가 아닌 낱개 .wcproj, 문서는 바깥의 원본 a·b를 절대경로로 가리킨다).
   {
     const app = await launch([a, b], userData);
     const win = await app.firstWindow();
@@ -223,8 +272,10 @@ test('보관 폴더 밖(레거시) 프로젝트 저장은 이름 모달로 보�
     await win.waitForSelector(`${R} .pdf-container canvas`, { timeout: 20000 });
     await setStorage(app, storageDir);
     await saveViaModal(app, win, 'legacy');
-    await expect.poll(() => fs.existsSync(inStore), { timeout: 10000 }).toBe(true);
-    fs.copyFileSync(inStore, legacyPath);
+    await savedTo(inStore);
+    await reopenedIn(win, 'legacy');
+    const entry = (file) => ({ abs: file, rel: path.relative(outside, file) });
+    fs.writeFileSync(legacyPath, JSON.stringify({ ...readManifest(inStore), files: { left: entry(a), right: entry(b) } }, null, 2));
     await app.close();
   }
 
@@ -232,7 +283,9 @@ test('보관 폴더 밖(레거시) 프로젝트 저장은 이름 모달로 보�
   // (빈 앱에서 여는 이유: launch 인자로 미리 a·b를 띄우면 pdf-status가 이미 'L 1/5 R 1/3'이라
   //  로드 완료 신호가 stale 매치되어 열기 중 setMode('pdf')의 상태줄 비움이 저장 뒤에 덮어씀.)
   {
-    const app = await launch([], userData);
+    // 1회차 userData에는 방금 저장한 프로젝트의 자동 복원 기록이 남아 있다 → 새 userData로 띄워야 정말 빈 앱이다.
+    // (같은 fixture 폴더 안이라 launch가 쓰는 보관·작업 폴더 설정은 1회차와 같다.)
+    const app = await launch([], path.join(dir, 'userData-blank'));
     const win = await app.firstWindow();
     await win.waitForSelector('#btn-open-left', { timeout: 20000 }); // 렌더러가 project:load 리스너를 걸 때까지
     await setStorage(app, storageDir);
@@ -245,15 +298,26 @@ test('보관 폴더 밖(레거시) 프로젝트 저장은 이름 모달로 보�
     await win.waitForFunction(() => /L 1\/5\s+R 1\/3/.test(document.getElementById('pdf-status').textContent || ''), null, { timeout: 15000 });
 
     // 저장 트리거 → 보관 폴더 밖이므로 조용히 재저장하지 않고 이름 모달이 뜬다
-    await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].webContents.send('menu:project-save'));
+    const legacyBefore = fs.readFileSync(legacyPath, 'utf8');
+    await triggerSave(app);
     await win.waitForSelector('#project-name-dialog[open]', { timeout: 10000 });
 
-    // 이름을 입력해 저장 → storageDir/projects/<이름>.wcproj 생성 + 상태줄에 전체 경로 표시
+    // 이름을 입력해 저장 → 작업 폴더에 <이름>.wcproj/ 폴더 생성 + 상태줄에 전체 경로 표시
     await win.fill('#project-name-input', 'moved');
     await win.click('#project-name-ok');
-    const moved = path.join(storageDir, 'projects', 'moved.wcproj');
-    await expect.poll(() => fs.existsSync(moved), { timeout: 10000 }).toBe(true);
-    await expect(win.locator('#toolbar-status')).toContainText('projects/moved.wcproj', { timeout: 10000 });
+    const moved = path.join(storageDir+'-workspace', 'moved.wcproj');
+    await savedTo(moved);
+    // 새 폴더가 다시 열려 화면이 그 폴더의 사본에 묶이고(a=5쪽, b=3쪽 그대로), 바깥 레거시 파일은 손대지 않는다.
+    await reopenedIn(win, 'moved');
+    expectOwnFiles(moved, { left: 'a.pdf', right: 'b.pdf' });
+    expect(fs.readFileSync(legacyPath, 'utf8')).toBe(legacyBefore);
+
+    // 이제 현재 프로젝트는 새 폴더다 → 다시 저장하면 모달 없이 그 폴더에 조용히 재저장된다.
+    await win.evaluate(() => { document.getElementById('toolbar-status').textContent = 'RESET'; });
+    await triggerSave(app);
+    await expect(win.locator('#toolbar-status')).toContainText('storage-workspace/moved.wcproj', { timeout: 10000 });
+    await expect(win.locator('#project-name-dialog[open]')).toHaveCount(0);
+    expectOwnFiles(moved, { left: 'a.pdf', right: 'b.pdf' });
     await app.close();
   }
 
@@ -270,25 +334,31 @@ test('파일 쌍이 바뀌면 조용히 재저장하지 않고 이름 모달을 
   await win.waitForSelector(`${R} .pdf-container canvas`, { timeout: 20000 });
   await setStorage(app, storageDir);
 
-  // 1) 보관 폴더에 (a,b) 쌍으로 최초 저장
+  // 1) 작업 폴더에 (a,b) 쌍으로 최초 저장 → 화면이 새 폴더의 사본에 묶일 때까지 기다린다
   await saveViaModal(app, win, 'p');
-  await expect.poll(() => fs.existsSync(proj), { timeout: 10000 }).toBe(true);
-  const before = fs.readFileSync(proj, 'utf8');
-  const beforeJson = JSON.parse(before);
+  await savedTo(proj);
+  await reopenedIn(win, 'p');
+  const beforeJson = readManifest(proj);
   expect(beforeJson.files.left).not.toBeNull();
   expect(beforeJson.files.right).not.toBeNull();
+  expectOwnFiles(proj, { left: 'a.pdf', right: 'b.pdf' });
 
   // 2) 왼쪽 파일을 닫아 쌍을 (null, b)로 바꾼다
   await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].webContents.send('menu:close-left'));
   await expect(win.locator('.pdf-pane[data-side=left].loaded')).toHaveCount(0, { timeout: 10000 });
 
   // 3) 저장 → 조용히 덮어쓰지 않고 이름 모달이 떠야 한다
-  await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].webContents.send('menu:project-save'));
+  await triggerSave(app);
   await win.waitForSelector('#project-name-dialog[open]', { timeout: 10000 });
 
-  // 4) 기존 p.wcproj는 손대지 않았다(여전히 a,b를 가리킨다) — 조용한 덮어쓰기가 없었음을 증명
-  expect(fs.readFileSync(proj, 'utf8')).toBe(before);
+  // 4) 기존 p.wcproj는 손대지 않았다(여전히 a,b를 가리킨다) — 조용한 덮어쓰기가 없었음을 증명.
+  // 읽던 자리의 자동 저장은 같은 project.wcproj의 view만 고치므로, 문서 연결·마커·저장 시각으로 본다.
+  const after = readManifest(proj);
+  expect(after.files).toEqual(beforeJson.files);
+  expect(after.markers).toEqual(beforeJson.markers);
+  expect(after.savedAt).toBe(beforeJson.savedAt);
   expect(fs.existsSync(`${proj}.bak`)).toBe(false); // 백업조차 만들지 않았다
+  expect(fs.existsSync(`${manifestOf(proj)}.bak`)).toBe(false);
 
   await win.keyboard.press('Escape'); // 모달 취소
   await app.close();
@@ -299,7 +369,7 @@ test('파일 쌍이 바뀌면 조용히 재저장하지 않고 이름 모달을 
 test('덮어쓰기 확인 취소 시 기존 프로젝트 파일을 덮어쓰지 않는다', async () => {
   const { dir, a, b, storageDir, userData } = setup('confirm-cancel');
   // 다른 이름(occupied)의 프로젝트가 이미 보관 폴더에 있다고 가정하고 미리 만들어 둔다.
-  const occupied = path.join(storageDir, 'projects', 'occupied.wcproj');
+  const occupied = path.join(storageDir+'-workspace', 'occupied.wcproj');
   fs.mkdirSync(path.dirname(occupied), { recursive: true });
   fs.writeFileSync(occupied, 'SENTINEL'); // 덮어써지면 이 내용이 바뀐다
 

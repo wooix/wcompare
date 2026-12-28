@@ -6,8 +6,8 @@ const project = require('./project.js');
 const recentFiles = require('./recentFiles.js');
 const openFiles = require('./openFiles.js');
 
-const send = (ch) => {
-  const w = BrowserWindow.getFocusedWindow();
+const send = (ch, win) => {
+  const w = win || BrowserWindow.getFocusedWindow();
   if (w) w.webContents.send(ch);
 };
 const focused = () => BrowserWindow.getFocusedWindow();
@@ -95,10 +95,15 @@ function build() {
       { label: 'Close Right', accelerator: 'CmdOrCtrl+Alt+Shift+W', click: () => send('menu:close-right') },
       { label: 'Save', accelerator: 'CmdOrCtrl+S', click: () => send('menu:save') },
       { type: 'separator' },
-      { label: 'Open Project…', accelerator: 'CmdOrCtrl+Shift+P', click: () => { project.open(focused()).catch(() => {}); } },
+      { label: 'Open Project…', accelerator: 'CmdOrCtrl+Shift+P', click: (_item, win) => handlers.openProject?.(win || menuWindow()) },
       { label: 'Save Project', accelerator: 'CmdOrCtrl+Shift+S', click: () => send('menu:project-save') },
       { label: 'Save Project As…', click: () => send('menu:project-save-as') },
       { label: 'Recent Projects', submenu: recentSubmenu() },
+      { label: 'Show Project Folder', click: () => send('menu:project-reveal') },
+      { type: 'separator' },
+      { label: '프로젝트 묶음 내보내기…', click: (_item, win) => send('menu:project-export-archive', win || menuWindow()) },
+      { label: '프로젝트 묶음 가져오기…', click: (_item, win) => send('menu:project-import-archive', win || menuWindow()) },
+      { label: '다른 Mac으로 프로젝트 보내기…', click: (_item, win) => send('menu:project-send-archive', win || menuWindow()) },
       { type: 'separator' },
       { label: 'Settings…', accelerator: 'CmdOrCtrl+,', click: () => send('menu:settings') },
       { type: 'separator' }, { role: 'quit' },
@@ -107,8 +112,12 @@ function build() {
     // (Chromium이 자동 처리하는 게 아니라 애플리케이션 메뉴의 accelerator를 통해 라우팅된다).
     { role: 'editMenu' },
     { label: 'View', submenu: [
+      { label: '원문', click: () => send('menu:layout-original') },
       { label: '대조 (원문 · 번역)', click: () => send('menu:layout-compare') },
-      { label: '설명 (paper-helper)', click: () => send('menu:layout-explain') },
+      { label: '웹 설명 (paper-helper)', click: () => send('menu:layout-explain') },
+      { label: '논문 해석', click: () => send('menu:layout-interpret') },
+      { label: '연속 보기', click: () => send('menu:scroll-continuous') },
+      { label: '한 쪽 보기', click: () => send('menu:scroll-page') },
       { label: '요약 표시 / 숨기기', click: () => send('menu:toggle-summary') },
       { type: 'separator' },
       { label: 'Next Diff', accelerator: 'F7', click: () => send('menu:next-diff') },

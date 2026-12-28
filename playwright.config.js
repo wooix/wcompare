@@ -1,5 +1,20 @@
 // playwright.config.js
 const { defineConfig } = require('@playwright/test');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+
+if (!process.env.WCOMPARE_STORAGE_DIR) {
+  const storage = fs.mkdtempSync(path.join(os.tmpdir(), 'wcompare-e2e-storage-'));
+  process.env.WCOMPARE_STORAGE_DIR = storage;
+  process.on('exit', () => fs.rmSync(storage, { recursive: true, force: true }));
+}
+
+if (!process.env.WCOMPARE_WORKSPACE_DIR) {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'wcompare-e2e-workspace-'));
+  process.env.WCOMPARE_WORKSPACE_DIR = workspace;
+  process.on('exit', () => fs.rmSync(workspace, { recursive: true, force: true }));
+}
 
 // e2e는 실제 Electron 창을 띄운다. 그대로 두면 테스트를 돌릴 때마다 창 수십 개가 사용자 화면 위로
 // 튀어나와 다른 작업을 방해한다. main.js가 이 변수를 보고 창을 show:false로 만든다 —

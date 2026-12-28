@@ -58,6 +58,10 @@ const fs = require('fs');let prompt='';process.stdin.on('data',d=>prompt+=d);pro
     const explanation = await call('wait_job', { job_id: explained.id, seconds: 20 });
     expect(explanation.status).toBe('succeeded');
     await expect(win.frameLocator('.pdf-explanation iframe').locator('#reader h1')).toBeVisible();
+    const interpreted = await call('explain', { window_id: id, kind: 'interpretation' });
+    expect((await call('wait_job', { job_id: interpreted.id, seconds: 20 })).status).toBe('succeeded');
+    await expect(win.locator('#btn-layout-interpret')).toHaveClass(/on/);
+    await expect(win.frameLocator('.pdf-explanation iframe').locator('#reader h1')).toBeVisible();
     const translated = await call('translate', { window_id: id });
     const translation = await call('wait_job', { job_id: translated.id, seconds: 20 });
     expect(translation.status).toBe('succeeded');

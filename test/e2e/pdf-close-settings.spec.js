@@ -18,6 +18,8 @@ function setup(tag) {
   fs.writeFileSync(b, makePdf(3, { height: 900 }));
   const userData = path.join(dir, 'userData');
   const storageDir = path.join(dir, 'storage');
+  fs.mkdirSync(userData);
+  fs.writeFileSync(path.join(userData, 'settings.json'), JSON.stringify({ workspaceDir: storageDir+'-workspace', storageDir }));
   return { dir, a, b, userData, storageDir };
 }
 
@@ -28,7 +30,7 @@ const launch = (args, userData) => electron.launch({ args: [MAIN, `--user-data-d
 const setStorage = (app, dir) => app.evaluate((_electron, d) => {
   const cache = process.mainModule.require('module')._cache; // 프로세스 전역 CommonJS 캐시
   const key = Object.keys(cache).find((k) => k.replace(/\\/g, '/').endsWith('/src/main/settings.js'));
-  cache[key].exports.set({ storageDir: d });
+  cache[key].exports.set({ storageDir: d, workspaceDir: d+'-workspace' });
 }, dir);
 
 test('PDF ✕ 닫기: 해당 pane만 닫히고 반대편은 유지되며 재오픈이 정상 동작한다', async () => {
@@ -79,7 +81,7 @@ test('File 메뉴에서 ⌘W는 창을 닫고 파일 닫기는 별도 단축키�
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-test('설정 다이얼로그: 체크박스를 켜면 settings에 즉시 반영된다', async () => {
+test('설정에서 프로젝트 자동 보관을 안내하고 저장 위치를 바꾼다', async () => {
   const { dir, userData, storageDir } = setup('settings');
   const app = await launch([], userData);
   const win = await app.firstWindow();
@@ -87,25 +89,26 @@ test('설정 다이얼로그: 체크박스를 켜면 settings에 즉시 반영�
   // 대형 번들(app.js)은 정적 #toolbar보다 늦게 실행된다 → change 핸들러가 붙을 때까지 기다린다.
   // (app.js 최상위는 동기 실행이라 이 핸들러가 붙었다면 초기화가 전부 끝난 것.)
   await win.waitForFunction(
-    () => typeof document.getElementById('set-archive-pdf').onchange === 'function', null, { timeout: 20000 });
+    () => typeof document.getElementById('set-storage-change').onclick === 'function', null, { timeout: 20000 });
   await setStorage(app, storageDir);
 
   // menu:settings를 직접 누를 수 없으므로 dialog를 직접 띄운다
   await win.evaluate(() => document.getElementById('settings-dialog').showModal());
-  await win.check('#set-archive-pdf');
+  await expect(win.locator('#set-panel-general')).toContainText('원본·번역·해석·메모');
+  await app.evaluate(({ dialog }, p) => {
+    dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [p] });
+  }, storageDir);
+  await win.click('#set-storage-change');
   await expect
-    .poll(() => win.evaluate(async () => (await window.wcompare.settings.get()).archivePdfOnOpen))
-    .toBe(true);
-  await win.check('#set-keep-translations');
-  await expect
-    .poll(() => win.evaluate(async () => (await window.wcompare.settings.get()).keepTranslationsInStorage))
-    .toBe(true);
+    .poll(() => win.evaluate(async () => (await window.wcompare.settings.get()).storageDir))
+    .toBe(storageDir);
+  await expect(win.locator('#set-storage-path')).toHaveValue(storageDir);
 
   await app.close();
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-test('프로젝트 이름 모달: 이름 전체가 선택된 채 뜨고, 입력하면 projects/에 저장된다', async () => {
+test('프로젝트 이름 모달: 이름 전체가 선택된 채 뜨고, 입력하면 작업 폴더에 저장된다', async () => {
   const { dir, a, b, userData, storageDir } = setup('name');
   const app = await launch([a, b], userData);
   const win = await app.firstWindow();
@@ -114,7 +117,7 @@ test('프로젝트 이름 모달: 이름 전체가 선택된 채 뜨고, 입력�
   await setStorage(app, storageDir);
 
   // 저장 트리거 → 이름 모달이 뜬다
-  await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].webContents.send('menu:project-save'));
+  await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].webContents.send('menu:project-save-as'));
   await win.waitForSelector('#project-name-dialog[open]', { timeout: 10000 });
 
   // 입력이 포커스되고 이름 전체(확장자 제외)가 선택돼 있다 — 요구사항의 핵심
@@ -130,7 +133,7 @@ test('프로젝트 이름 모달: 이름 전체가 선택된 채 뜨고, 입력�
   await win.fill('#project-name-input', 'myproj');
   await win.click('#project-name-ok');
 
-  const proj = path.join(storageDir, 'projects', 'myproj.wcproj');
+  const proj = path.join(storageDir+'-workspace', 'myproj.wcproj');
   await expect.poll(() => fs.existsSync(proj), { timeout: 10000 }).toBe(true);
 
   await app.close();

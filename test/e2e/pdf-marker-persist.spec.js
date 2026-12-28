@@ -17,6 +17,8 @@ function setup(tag) {
   fs.writeFileSync(a, makePdf(3, { height: 900 }));
   const userData = path.join(dir, 'userData');
   const storageDir = path.join(dir, 'storage');
+  fs.mkdirSync(userData);
+  fs.writeFileSync(path.join(userData, 'settings.json'), JSON.stringify({ workspaceDir: storageDir }));
   return { dir, a, userData, storageDir };
 }
 
@@ -26,7 +28,7 @@ const launch = (args, userData) => electron.launch({ args: [MAIN, `--user-data-d
 const setStorage = (app, dir) => app.evaluate((_electron, d) => {
   const cache = process.mainModule.require('module')._cache;
   const key = Object.keys(cache).find((k) => k.replace(/\\/g, '/').endsWith('/src/main/settings.js'));
-  cache[key].exports.set({ storageDir: d });
+  cache[key].exports.set({ workspaceDir: d });
 }, dir);
 
 const selectFirstSpan = (win, pane) => win.evaluate((sel) => {
@@ -42,9 +44,16 @@ const markHighlight = (win) => win.evaluate(() => window.dispatchEvent(new Keybo
   key: 'H', shiftKey: true, metaKey: true, ctrlKey: true, bubbles: true, cancelable: true,
 })));
 
+// 마커는 작업 폴더의 프로젝트 폴더(<이름>.wcproj/stash/<해시>/annotations)에 저장된다(프로젝트 폴더는 여럿일 수 있다).
 const markersDirFiles = (storageDir) => {
-  try { return fs.readdirSync(path.join(storageDir, 'markers')).filter((f) => f.endsWith('.json')); }
-  catch { return []; }
+  const list = (dir) => { try { return fs.readdirSync(dir); } catch { return []; } };
+  return list(storageDir).filter(name => name.endsWith('.wcproj')).flatMap((project) => {
+    const stash = path.join(storageDir, project, 'stash');
+    return list(stash).flatMap((id) => {
+      const dir = path.join(stash, id, 'annotations');
+      return list(dir).map(name => path.join(dir, name));
+    });
+  });
 };
 
 test('하이라이트를 찍으면 자동 저장되고, 같은 PDF를 다시 열면 복원된다', async () => {
@@ -67,7 +76,7 @@ test('하이라이트를 찍으면 자동 저장되고, 같은 PDF를 다시 열
   }
 
   // 저장 파일 내용 검증(형식·마커)
-  const file = path.join(storageDir, 'markers', markersDirFiles(storageDir)[0]);
+  const file = markersDirFiles(storageDir)[0];
   const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
   expect(saved.format).toBe('wcompare-markers');
   expect(saved.markers).toHaveLength(1);

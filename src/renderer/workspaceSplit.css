@@ -1,0 +1,51 @@
+/* src/renderer/workspaceSplit.css — 작업 폴더와 PDF 사이의 세로 손잡이. */
+.workspace-split {
+  flex: 0 0 9px;
+  position: relative;
+  box-sizing: border-box;
+  cursor: col-resize;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  background: var(--bg-panel, #1b222e);
+  outline: none;
+}
+/* 가운데 선 + 잡는 자리 표시 */
+.workspace-split::before {
+  content: '';
+  position: absolute;
+  inset: 0 4px;
+  background: var(--border, #2e3847);
+}
+.workspace-split::after {
+  content: '';
+  position: absolute;
+  left: 3px;
+  top: calc(50% - 16px);
+  width: 3px;
+  height: 32px;
+  border-radius: 2px;
+  background: var(--fg-subtle, #9caac0);
+  opacity: 0.55;
+}
+.workspace-split:is(:hover, :focus-visible, .dragging)::before { inset: 0 3px; background: var(--accent, #627eea); }
+.workspace-split:is(:hover, :focus-visible, .dragging)::after { background: var(--accent, #627eea); opacity: 1; }
+
+/* 폴더가 접혀 있으면 손잡이도 자리를 차지하지 않는다. */
+#pdf-workspace[hidden] ~ .workspace-split { display: none; }
+
+/* 끄는 동안 iframe이 포인터를 가로채거나 글자가 선택되지 않게 한다.
+   성능: #pdfview:has(...)를 쓰지 않는다. :has가 #pdfview에 걸리면 PDF.js가 레이어를 붙일
+   때마다 하위 트리 전체의 스타일이 다시 계산된다. 대신 workspaceSplit.js가 끄는 동안
+   호스트에 .workspace-dragging을 붙인다. */
+#pdfview.workspace-dragging iframe { pointer-events: none; }
+#pdfview.workspace-dragging { cursor: col-resize; user-select: none; -webkit-user-select: none; }
+
+/* 손잡이가 경계선 노릇을 하므로 폴더 자체의 오른쪽 선은 뺀다. */
+@media (min-width: 841px) {
+  #pdf-workspace { border-right: 0; }
+}
+/* 좁은 창에서는 폴더가 PDF 위에 뜨는 overlay라 나눌 경계가 없다. */
+@media (max-width: 840px) {
+  .workspace-split { display: none; }
+}

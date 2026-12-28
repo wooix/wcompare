@@ -5,11 +5,14 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { createSettingsStore } = require('./settingsStore.js');
+const { isPdfEngine } = require('./localModel');
 
 const DEFAULTS = {
-  storageDir: path.join(os.homedir(), '.local', 'wcompare'),
-  archivePdfOnOpen: false,
-  keepTranslationsInStorage: false,
+  storageDir: process.env.WCOMPARE_STORAGE_DIR || path.join(os.homedir(), '.local', 'wcompare'),
+  // 작업 폴더 — 왼쪽 파일 트리의 루트. 사용자가 직접 정리하는 PDF·프로젝트가 놓이는 곳으로,
+  // 앱이 관리하는 보관 폴더(storageDir)와는 별개다(겹치는 것도 막는다 — workspace.validateRoot).
+  // storageDir처럼 절대경로만 저장되며, 렌더러의 settings:set으로는 못 바꾸고 dialog(workspace:pick-dir)를 거친다.
+  workspaceDir: process.env.WCOMPARE_WORKSPACE_DIR || path.join(os.homedir(), 'Documents', 'wcompare'),
   // 툴바 토글 단축키(사용자 변경 가능). 기본은 기존 기능과 겹치지 않게 ⌥ 위주로 고른다
   // (⌘F=찾기, ⌘S=저장, ⌘N=새 창, ⌘→=앞으로가 이미 쓰여 충돌하므로).
   shortcuts: {
@@ -29,13 +32,16 @@ const DEFAULTS = {
     // 좌우 비교 창을 같은 폭으로 잠글지. 끄면 가운데 분할선을 끌어 옮길 수 있지만,
     // 폭이 달라지면 같은 문장이 좌우에서 다른 지점에서 접힌다.
     paneEqualWidth: true,
+    // 왼쪽 작업 폴더 사이드바를 펼쳐 둘지. 처음 펼칠 때 비로소 작업 폴더를 만들고 읽는다.
+    workspaceOpen: true,
   },
-  // 번역 AI 모델 선택. engine은 agy/claude/codex 중 선택한다.
+  // 로컬 엔진은 PDF 번역용이며 다른 작업에는 마지막으로 선택한 클라우드 엔진을 사용한다.
   // Codex 모델 목록은 설정을 열 때마다 CLI model/list로 조회하며 설정 파일에 보관하지 않는다.
   // agyModel/claudeModel이 빈 문자열이면 엔진 기본값을 쓴다(플래그 생략).
   // agyModels는 "목록 새로고침"(agy models)으로 채워지고, claudeModels는 자주 쓰는 값으로 미리 채운다.
   translate: {
     engine: 'codex',
+    cloudEngine: 'codex',
     codexModel: 'gpt-6-astra',
     codexEffort: 'low',
     agyModel: '',
@@ -55,6 +61,7 @@ const DEFAULTS = {
     sectionsSpec: '', sectionsTail: '',
     flowSpec: '', flowTail: '',
   },
+  explanationPrompts: { web: '', interpretation: '' },
 };
 
 let store = null;
@@ -73,7 +80,7 @@ const set = (patch) => { inst().set(patch); return get(); };
 // downloads: URL로 받은 PDF를 두는 곳 — 원본이 로컬에 없으므로 여기 파일이 곧 원본이다.
 // summaries: 논문 요약 캐시 — LLM 호출이 느리고 비싸서 같은 논문을 다시 열면 즉시 복원해야 한다.
 const SUBDIRS = {
-  documents: 'documents', translations: 'translations', projects: 'projects',
+  documents: 'documents', translations: 'translations',
   markers: 'markers', downloads: 'downloads', summaries: 'summaries', explanations: 'explanations',
   // memo 모드가 쓰는 메모 원문(.md)과 번역본(.ko.md)이 함께 쌓이는 곳.
   memos: 'memos',
@@ -86,4 +93,7 @@ function dirFor(kind) {
   return dir;
 }
 
-module.exports = { get, set, dirFor, DEFAULTS };
+const nonPdfTranslate = (translate) => isPdfEngine(translate.engine)
+  ? { ...translate, engine: translate.cloudEngine } : translate;
+
+module.exports = { get, set, dirFor, nonPdfTranslate, DEFAULTS };

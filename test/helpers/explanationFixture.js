@@ -18,9 +18,11 @@ process.stdin.on('end', () => {
   fs.appendFileSync(process.env.EXPLANATION_LOG, JSON.stringify({ args: process.argv.slice(2), prompt, cwd: process.cwd() }) + '\\n');
   if (process.env.EXPLANATION_MODE === 'hang') { setInterval(() => {}, 1000); return; }
   if (process.env.EXPLANATION_MODE === 'error') { process.exitCode = 1; return; }
-  const paper = JSON.parse(fs.readFileSync(process.env.EXPLANATION_FIXTURE));
-  fs.writeFileSync('paper.json', JSON.stringify(paper));
-  fs.writeFileSync('source-inventory.json', JSON.stringify(paper.sourceInventory));
+  setTimeout(() => {
+    const paper = JSON.parse(fs.readFileSync(process.env.EXPLANATION_FIXTURE));
+    fs.writeFileSync('paper.json', JSON.stringify(paper));
+    fs.writeFileSync('source-inventory.json', JSON.stringify(paper.sourceInventory));
+  }, Number(process.env.EXPLANATION_DELAY_MS || 0));
 });
 `, { mode: 0o755 });
   const log = path.join(dir, 'calls.jsonl');

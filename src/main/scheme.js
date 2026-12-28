@@ -17,6 +17,11 @@ function handleScheme() {
   // app://bundle/<file> → dist/renderer/<file>
   protocol.handle('app', (request) => {
     const url = new URL(request.url);
+    if (url.hostname === 'bundle' && url.pathname === require('./readerStorage').page) {
+      return new Response('<!doctype html><meta charset="utf-8"><title>wcompare</title><body></body>', {
+        headers: { 'Content-Type': 'text/html', 'Content-Security-Policy': "default-src 'none'; frame-src paper:" },
+      });
+    }
     const rel = decodeURIComponent(url.pathname).replace(/^\/+/, '') || 'index.html';
     const filePath = path.join(ROOT, rel);
     // 디렉토리 탈출 방지. startsWith(ROOT)는 "renderer-attack" 같은 동일 접두사

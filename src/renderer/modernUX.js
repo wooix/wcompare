@@ -3,9 +3,10 @@ export function initModernUX() {
   const $ = id => document.getElementById(id);
   const header = document.createElement('header');
   header.id = 'workspace-header';
-  header.innerHTML = '<div class="brand"><span class="brand-mark">w</span><div><strong>wcompare</strong><small>읽고, 비교하고, 이해하세요</small></div></div><div id="workspace-modes"></div><div class="header-actions"><button id="ai-settings-shortcut" title="번역 엔진·모델 설정">AI 설정</button></div>';
+  header.innerHTML = '<div class="brand"><img class="brand-mark" src="wcompare-icon.png" alt="" draggable="false"><strong>wcompare</strong></div><div id="workspace-modes"></div><div id="workspace-files"></div><div class="header-actions"><button id="ai-settings-shortcut" title="번역 엔진·모델 설정">AI 설정</button></div>';
   document.body.prepend(header);
   $('workspace-modes').append($('mode-switch'));
+  for (const id of ['btn-workspace', 'btn-open-left', 'btn-open-right', 'btn-reload-files', 'btn-toc', 'btn-dict']) $('workspace-files').append($(id));
   const settings = $('btn-settings');
   if (settings) { settings.textContent = '설정'; header.querySelector('.header-actions').append(settings); }
   $('ai-settings-shortcut').onclick = () => {
@@ -65,7 +66,7 @@ export function initModernUX() {
 
   // Keep binary toggles accessible when existing controllers change their classes.
   const updateToggle = el => el.setAttribute('aria-pressed', String(el.classList.contains('on')));
-  const toggles = document.querySelectorAll('#mode-switch button, #pdf-layout button, #btn-fit, #btn-sync, #btn-night, #btn-wrap, #btn-equal');
+  const toggles = document.querySelectorAll('#mode-switch button, #pdf-layout button:not(#btn-video), #btn-fit, #btn-sync, #btn-night, #btn-wrap, #btn-equal');
   const observer = new MutationObserver(records => records.forEach(r => updateToggle(r.target)));
   for (const el of toggles) { updateToggle(el); observer.observe(el, { attributes: true, attributeFilter: ['class'] }); }
 

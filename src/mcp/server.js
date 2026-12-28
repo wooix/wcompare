@@ -24,10 +24,11 @@ tool('open_arxiv', 'Download an arXiv paper and open its PDF in a new wcompare w
 for (const operation of ['translate', 'explain', 'summarize']) {
   const descriptions = {
     translate: 'Run wcompare\'s configured PDF translation process and open the Korean output beside the source.',
-    explain: 'Run wcompare\'s predefined paper-helper explanation process and display its validated HTML with the PDF.',
+    explain: 'Run the configured web explanation or paper interpretation process. Set kind=interpretation for a separate reader that follows the paper section by section. Display its validated HTML with the PDF.',
     summarize: 'Run wcompare\'s configured paper summary process and display the summary panel.',
   };
   const schema = { window_id: windowId, force: z.boolean().default(false) };
+  if (operation === 'explain') schema.kind = z.enum(['web', 'interpretation']).default('web');
   if (operation === 'summarize') schema.kinds = z.array(z.enum(['overview', 'narrative', 'sections', 'flow'])).min(1).optional();
   tool(operation, descriptions[operation] + ' Starts a background job and returns its id. Use wait_job/get_job until succeeded, failed, cancelled or interrupted. Reuse existing output unless force=true. Only call when the user requests this action.',
     schema, 'start_job', args => ({ ...args, operation }));
@@ -38,8 +39,9 @@ tool('wait_job', 'Wait up to 25 seconds for a terminal job state; returns curren
 }, 'wait_job', undefined, true);
 tool('list_jobs', 'List recent wcompare jobs, including interrupted jobs from a previous app run.', {}, 'list_jobs', undefined, true);
 tool('cancel_job', 'Cancel the specified wcompare job and its worker process. Existing finished output is preserved.', { job_id: z.string().uuid() }, 'cancel_job');
-tool('set_view', 'Change PDF layout, summary visibility or which member of the source/translation pair is shown. Does not start AI work.', {
-  window_id: windowId, layout: z.enum(['compare', 'explain']).optional(),
+tool('set_view', 'Change PDF layout (original = one PDF at full width, compare = source beside translation), continuous or single-page scrolling, summary visibility or which member of the source/translation pair is shown. Does not start AI work.', {
+  window_id: windowId, layout: z.enum(['original', 'compare', 'explain', 'interpret']).optional(),
+  scroll_mode: z.enum(['continuous', 'page']).optional(),
   summary_visible: z.boolean().optional(), document: z.enum(['original', 'translation']).optional(),
 }, 'set_view');
 

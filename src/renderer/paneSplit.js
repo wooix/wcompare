@@ -89,15 +89,20 @@ function createPaneSplit(hostEl, { target, onResize } = {}) {
 
   // 폭을 화면에 반영한다. 창 크기가 바뀌면 허용 범위도 달라지므로 저장값을 다시 조인다 —
   // 넓은 화면에서 요약을 크게 잡아 둔 채 창을 좁히면 뷰어가 사라질 수 있기 때문이다.
+  function available() {
+    const folder = hostEl.querySelector('#pdf-workspace');
+    const docked = folder && !folder.hidden && getComputedStyle(folder).position !== 'absolute';
+    return hostEl.clientWidth - (docked ? folder.offsetWidth : 0);
+  }
   function apply() {
-    const total = hostEl.clientWidth;
+    const total = available();
     const next = clampWidth(width, total);
     if (next !== width) width = next;
     target.style.flex = `0 0 ${width}px`;
   }
 
   function setWidth(w, { save = true } = {}) {
-    const next = clampWidth(w, hostEl.clientWidth);
+    const next = clampWidth(w, available());
     if (next === width) return;
     width = next;
     target.style.flex = `0 0 ${width}px`;
@@ -108,24 +113,7 @@ function createPaneSplit(hostEl, { target, onResize } = {}) {
   // pointer capture를 쓰는 이유: 마우스가 창 밖이나 다른 요소 위로 나가도 이벤트가 계속
   // 이 요소로 오게 하려는 것이다. 안 쓰면 빠르게 끌 때 포인터가 손잡이를 앞질러 드래그가
   // 중간에 끊기고, 놓은 것을 못 받아 상태가 "누른 채"로 남는다.
-  el.addEventListener('pointerdown', (e) => {
-    e.preventDefault(); // 텍스트 선택 방지
-    el.setPointerCapture(e.pointerId);
-    el.classList.add('dragging');
-  });
-  el.addEventListener('pointermove', (e) => {
-    if (!el.hasPointerCapture(e.pointerId)) return;
-    // 요약은 오른쪽 끝 열이다 → 폭 = 컨테이너 오른쪽 끝 - 포인터 x.
-    const rect = hostEl.getBoundingClientRect();
-    setWidth(rect.right - e.clientX);
-  });
-  const end = (e) => {
-    if (!el.hasPointerCapture(e.pointerId)) return;
-    el.releasePointerCapture(e.pointerId);
-    el.classList.remove('dragging');
-  };
-  el.addEventListener('pointerup', end);
-  el.addEventListener('pointercancel', end);
+  bindSplitDrag(el, x => setWidth(hostEl.getBoundingClientRect().right - x));
   // 더블클릭으로 기본 폭 복귀 — 끝까지 끌어 놓고 되돌리지 못하는 상황을 막는 탈출구다.
   el.addEventListener('dblclick', () => setWidth(DEFAULT_WIDTH));
 
@@ -133,4 +121,71 @@ function createPaneSplit(hostEl, { target, onResize } = {}) {
   return { el, apply, getWidth: () => width };
 }
 
-module.exports = { createPaneSplit, clampWidth, MIN_SUMMARY, MIN_REST, DEFAULT_WIDTH };
+// Capture the pointer on the handle even when it moves across a reader iframe.
+// Perf: the drag state is mirrored onto the host (#pdfview.split-dragging) so CSS never needs
+// #pdfview:has(.dragging), which re-resolves the whole subtree on every PDF.js layer mutation.
+function bindSplitDrag(el, move) {
+  const setDragging = on => {
+    el.classList.toggle('dragging', on);
+    el.parentElement?.classList.toggle('split-dragging', on);
+  };
+  el.addEventListener('pointerdown', event => {
+    if (!event.isPrimary || event.button !== 0) return;
+    event.preventDefault();
+    el.setPointerCapture(event.pointerId);
+    setDragging(true);
+  });
+  el.addEventListener('pointermove', event => {
+    if (el.hasPointerCapture(event.pointerId)) move(event.clientX);
+  });
+  el.addEventListener('lostpointercapture', () => setDragging(false));
+}
+
+// The PDF and the reader share only the space left after the outline and summary.
+// Flex proportions keep that split when either optional panel opens or the window resizes.
+function createReaderSplit(host, pdf, reader, onResize) {
+  const key = 'wc-pdf-reader-percent';
+  const min = 15, max = 85, initial = 40;
+  const handle = document.createElement('div');
+  handle.className = 'reader-split';
+  handle.tabIndex = 0;
+  handle.setAttribute('role', 'separator');
+  handle.setAttribute('aria-orientation', 'vertical');
+  handle.setAttribute('aria-label', 'PDF와 읽기 자료 너비 조절');
+  handle.setAttribute('aria-valuemin', String(min));
+  handle.setAttribute('aria-valuemax', String(max));
+  handle.title = '드래그로 너비 조절 · 더블클릭으로 기본 너비';
+  host.insertBefore(handle, reader);
+  let percent = initial;
+  let raf = 0;
+  function apply(value) {
+    percent = Math.min(max, Math.max(min, Math.round(value)));
+    host.style.setProperty('--pdf-share', percent);
+    host.style.setProperty('--reader-share', 100 - percent);
+    handle.setAttribute('aria-valuenow', String(percent));
+    handle.setAttribute('aria-valuetext', 'PDF ' + percent + '%');
+  }
+  function change(value) {
+    apply(value);
+    try { localStorage.setItem(key, String(percent)); } catch {}
+    if (!raf) raf = requestAnimationFrame(() => { raf = 0; onResize(); });
+  }
+  let saved;
+  try { saved = Number(localStorage.getItem(key)); } catch {}
+  apply(Number.isFinite(saved) && saved >= min && saved <= max ? saved : initial);
+  bindSplitDrag(handle, x => {
+    const left = pdf.getBoundingClientRect();
+    const right = reader.getBoundingClientRect();
+    const width = left.width + right.width;
+    if (width) change(100 * (x - left.left - handle.offsetWidth / 2) / width);
+  });
+  handle.addEventListener('dblclick', () => change(initial));
+  handle.addEventListener('keydown', event => {
+    const value = { ArrowLeft:percent - 2, ArrowRight:percent + 2, Home:min, End:max }[event.key];
+    if (value === undefined) return;
+    event.preventDefault();
+    change(value);
+  });
+}
+
+module.exports = { createPaneSplit, createReaderSplit, clampWidth, MIN_SUMMARY, MIN_REST, DEFAULT_WIDTH };

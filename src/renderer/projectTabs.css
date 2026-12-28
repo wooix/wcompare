@@ -1,0 +1,113 @@
+/* projectTabs.css — PDF 뷰어(#pdfview) 바로 위의 프로젝트 탭 막대.
+   높이가 고정이라 탭을 전환해도 뷰어 영역은 움직이지 않는다(탭이 0개일 때만 숨는다). */
+#project-tabs {
+  position: relative;
+  flex: 0 0 auto;
+  height: 30px;
+  background: var(--bg);
+  border-bottom: 1px solid var(--border-faint);
+  user-select: none;
+  -webkit-user-select: none;
+}
+#project-tabs[hidden] { display: none; }
+
+.project-tabs-list {
+  display: flex;
+  align-items: stretch;
+  height: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+}
+.project-tabs-list::-webkit-scrollbar { display: none; }
+
+/* 넘칠 때 잘린 쪽 가장자리를 흐려 더 있음을 알린다. */
+#project-tabs::before,
+#project-tabs::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 24px;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.12s;
+  z-index: 1;
+}
+#project-tabs::before { left: 0; background: linear-gradient(to right, var(--bg), transparent); }
+#project-tabs::after { right: 0; background: linear-gradient(to left, var(--bg), transparent); }
+#project-tabs.overflow-left::before,
+#project-tabs.overflow-right::after { opacity: 1; }
+
+.project-tab {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 1 auto;
+  min-width: 96px;
+  max-width: 220px;
+  padding: 0 6px 0 12px;
+  border-right: 1px solid var(--border-faint);
+  color: var(--fg-dim);
+  font-size: 12px;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  outline: none;
+}
+.project-tab:hover { background: var(--bg-tab-hover); color: var(--fg); }
+.project-tab[aria-selected="true"] {
+  background: var(--bg-panel);
+  color: var(--fg-strong);
+  box-shadow: inset 0 2px 0 var(--accent);
+  cursor: default;
+}
+.project-tab:focus-visible { box-shadow: inset 0 0 0 2px var(--accent); }
+
+.project-tab-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.project-tab-dir {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 40%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--fg-faint);
+  font-size: 11px;
+}
+
+.project-tab.unavailable .project-tab-label {
+  color: var(--fg-ghost);
+  font-style: italic;
+  text-decoration: line-through;
+}
+.project-tab.pending .project-tab-label { animation: project-tab-pending 0.9s ease-in-out infinite alternate; }
+@keyframes project-tab-pending { from { opacity: 1; } to { opacity: 0.45; } }
+
+body .project-tab-close {
+  flex: 0 0 auto;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: inherit;
+  font-size: 14px;
+  line-height: 16px;
+  opacity: 0;
+  cursor: pointer;
+}
+.project-tab:hover .project-tab-close,
+.project-tab:focus-visible .project-tab-close,
+.project-tab[aria-selected="true"] .project-tab-close { opacity: 0.65; }
+body .project-tab-close:hover { opacity: 1; background: var(--bg-btn-hover); }
+
+@media (prefers-reduced-motion: reduce) {
+  .project-tab.pending .project-tab-label { animation: none; opacity: 0.6; }
+}

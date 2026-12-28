@@ -6,6 +6,7 @@ const http = require('node:http');
 const path = require('node:path');
 const os = require('node:os');
 const fs = require('node:fs');
+const crypto = require('node:crypto');
 const { makePdf } = require('../helpers/makePdf.js');
 
 // URL 열기 경로를 태우기 위한 최소 로컬 서버(네트워크를 나가지 않는다).
@@ -24,15 +25,26 @@ const MAIN = path.join(__dirname, '..', '..', 'src', 'main', 'main.js');
 // e2e 공통: 렌더러가 localStorage에 남기는 UI 상태(보기 형태 wc-layout, Night, Dict)가
 // spec 사이로 새지 않도록 userData를 이 파일 전용 임시 폴더로 격리한다. 공유 프로필을 쓰면
 // 요약 패널이 열린 채로 시작해 pane 폭이 달라지고, 배율·스크롤을 재는 테스트가 실행 순서에 따라 흔들린다.
-const USER_DATA = fs.mkdtempSync(path.join(os.tmpdir(), 'wc-ud-'));
+
 const L = '.pdf-pane[data-side=left]';
 const R = '.pdf-pane[data-side=right]';
 const S = '.pdf-summary';
 
+// 요약은 작업 폴더의 프로젝트 폴더(<이름>.wcproj/stash/<해시>/ai/summary.json)에 저장된다.
+// 같은 논문의 프로젝트 폴더가 여럿일 수 있어 실제로 있는 파일을 모두 돌려준다.
+const summaryFiles = (workspace, source) => {
+  const hash = crypto.createHash('sha256').update(fs.readFileSync(source)).digest('hex');
+  let names = [];
+  try { names = fs.readdirSync(workspace); } catch { /* 작업 폴더가 아직 없다 */ }
+  return names.filter(name => name.endsWith('.wcproj'))
+    .map(name => path.join(workspace, name, 'stash', hash, 'ai', 'summary.json'))
+    .filter(file => fs.existsSync(file));
+};
+
 const setStorage = (app, dir) => app.evaluate((_electron, d) => {
   const cache = process.mainModule.require('module')._cache;
   const key = Object.keys(cache).find((k) => k.replace(/\\/g, '/').endsWith('/src/main/settings.js'));
-  cache[key].exports.set({ storageDir: d, translate: { engine: 'agy' } });
+  cache[key].exports.set({ workspaceDir: d, translate: { engine: 'agy' } });
 }, dir);
 
 // 가짜 agy: `agy -p <프롬프트>` 계약만 흉내 낸다. 프롬프트 안의 [할 일] 문구로 종류를 가른다
@@ -86,7 +98,9 @@ const callLog = (f) => (fs.existsSync(f) ? fs.readFileSync(f, 'utf8').trim().spl
 
 // 두 PDF를 열고 PDF 모드에 들어간 상태까지 만든다.
 async function launch(env, args, storageDir) {
-  const app = await electron.launch({ args: [MAIN, `--user-data-dir=${USER_DATA}`, ...args], env });
+  const profile = path.join(path.dirname(storageDir), 'summary-profile');
+  const app = await electron.launch({ args: [MAIN, `--user-data-dir=${profile}`, ...args],
+    env: { ...env, WCOMPARE_WORKSPACE_DIR: storageDir } });
   const win = await app.firstWindow();
   await win.waitForSelector(`${L} canvas`, { timeout: 20000 });
   await setStorage(app, storageDir);
@@ -161,12 +175,11 @@ test('재생성: 활성 탭 하나만 다시 만들고 나머지 탭의 캐시�
   // 최초 생성은 3종 전부 — 로그에 overview/sections/flow 순서로 세 줄이 남는다.
   expect(callLog(log)).toEqual(['overview', 'narrative', 'sections', 'flow']);
 
-  const cacheDir = path.join(storageDir, 'summaries');
   // 저장은 finally에서 await 없이 던져진다 — 버튼이 풀린 시점에 파일이 아직 없을 수 있으므로
   // 파일이 나타날 때까지 기다린 뒤 읽는다(아래 캐시 복원 테스트와 같은 관용구).
-  await expect.poll(() => { try { return fs.readdirSync(cacheDir).length; } catch { return 0; } },
-    { timeout: 10000 }).toBeGreaterThan(0);
-  const cacheFile = () => path.join(cacheDir, fs.readdirSync(cacheDir)[0]);
+  await expect.poll(() => summaryFiles(storageDir, a).length, { timeout: 10000 }).toBeGreaterThan(0);
+  const [saved] = summaryFiles(storageDir, a); // 이 창이 쓰는 프로젝트 폴더의 파일 — 재생성도 같은 파일을 고친다
+  const cacheFile = () => saved;
   const readCache = () => JSON.parse(fs.readFileSync(cacheFile(), 'utf8'));
   const before = readCache();
   const mtimeBefore = fs.statSync(cacheFile()).mtimeMs;
@@ -211,9 +224,7 @@ test('요약 캐시: 문서를 닫았다 다시 열면 재생성 없이 복원�
   // 흐름도까지 끝나야 캐시가 세 파트를 다 담는다 — "다시 생성" 버튼이 다시 눌릴 수 있게 되면 완료
   await expect(win.locator(`${S} .sum-regen`)).toBeEnabled({ timeout: 25000 });
 
-  const cacheDir = path.join(storageDir, 'summaries');
-  await expect.poll(() => (fs.existsSync(cacheDir) ? fs.readdirSync(cacheDir).length : 0),
-    { timeout: 10000 }).toBeGreaterThan(0);
+  await expect.poll(() => summaryFiles(storageDir, a).length, { timeout: 10000 }).toBeGreaterThan(0);
 
   // 닫았다 다시 연다 — 가짜 agy를 지워 두면 "재생성이 일어났다면 반드시 실패"한다
   await win.click(`${L} .pdf-close`);
@@ -545,6 +556,15 @@ test('요약 내보내기: 복사는 클립보드에, 저장은 고른 경로에
   await win.click(`${S} .sum-all`);
   await expect(win.locator(`${S} .sum-regen`)).toBeEnabled({ timeout: 25000 });
 
+  // WCOMPARE_TEST_CLIPBOARD_MEMORY=1이면 실제 시스템 클립보드를 건드리지 않는다 — main의 clipboard
+  // 객체(ipc.js가 쥔 것과 같은 객체)의 writeText/readText만 메모리로 바꿔, 복사 버튼 → IPC 경로는 그대로 검증한다.
+  if (process.env.WCOMPARE_TEST_CLIPBOARD_MEMORY === '1') {
+    await app.evaluate(({ clipboard }) => {
+      let mem = '';
+      clipboard.writeText = (text) => { mem = String(text); };
+      clipboard.readText = () => mem;
+    });
+  }
   // 앞선 값이 남아 공허하게 통과하지 않도록 클립보드를 먼저 다른 값으로 덮는다.
   await app.evaluate(({ clipboard }) => clipboard.writeText('__wc-not-copied-yet__'));
   await win.click(`${S} .sum-copy`);

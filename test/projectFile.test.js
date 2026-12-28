@@ -118,3 +118,13 @@ test('마커 개수/rect 상한으로 파서 DoS를 막는다', () => {
   const fat = [{ ...MARKER, rects: Array.from({ length: 900 }, () => ({ x: 0, y: 0, w: 0.1, h: 0.1 })) }];
   assert.equal(sanitizeMarkers(fat)[0].rects.length, 500);
 });
+
+test('다른 Mac에서 프로젝트만 하위 폴더로 옮겨도 같은 작업 폴더의 stash에서 복원한다', t => {
+  const dir = tmpDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const suffix = path.join('stash', 'a'.repeat(64), 'original', 'lecture01.pdf');
+  const file = touch(path.join(dir, suffix));
+  const text = serialize({ mode: 'pdf', files: { left: path.join('/old', suffix) } }, '/old/lecture01.wcproj');
+  const moved = touch(path.join(dir, 'Stanford', 'CS329Z', 'lecture01.wcproj'));
+  assert.deepStrictEqual(parse(text, moved).files.left, { path: file, missing: false });
+});

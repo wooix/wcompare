@@ -34,6 +34,7 @@
   }
   function decorate(root){
     if(!ready||!root)return;
+    window.PaperMath?.render(root);
     const selectors='[data-read-id],[data-trid],p,h1,h2,h3,h4,h5,h6,li,blockquote,figcaption,td,th,dt,dd,.toc-label,.chapter-subtitle,.context-item button';
     const blocks=$$(selectors,root);if(root.matches?.(selectors))blocks.unshift(root);
     for(const node of blocks){
@@ -45,6 +46,7 @@
   }
   function applyTerms(){for(const node of $$('.term-gloss'))node.hidden=excluded.has(canonical(node.dataset.termKey));paintHighlights();}
   function locationInfo(id){
+    if(id==='supplement'&&ctx.book.supplement)return {chapter:id,title:ctx.book.supplement.title};
     const c=ctx.book.chapters.find(c=>c.id===id||id.startsWith(c.id+'.'));
     if(!c)return {chapter:id,title:id};
     return {chapter:c.id,title:c.toc.find(t=>t.id===id)?.title||`${c.id.startsWith('S')?c.id.slice(1)+'장 · ':''}${c.label}`};
@@ -70,6 +72,7 @@
     }
     output+='<div class="toc-group">읽는 자리의 참고 자료</div><ul class="toc-tree supplement-tree">'+ctx.book.chapters.filter(c=>/^A\d+$/.test(c.id)).map(c=>treeNode(tocTree(c))).join('')+'</ul>';
     output+='<a class="toc-link" href="#terminology">Terminology (용어집)</a><a class="toc-link" href="#highlights">Highlights (하이라이트) <span data-highlight-count></span></a><a class="toc-link" href="#glossary">개념 풀이 노트</a><a class="toc-link" href="#map">전체 연구 지도</a><a class="toc-link" href="#about">자료 정보 · 참고문헌</a>';
+    if(ctx.book.supplement)output+=`<a class="toc-link" href="#supplement" data-section="supplement">${esc(ctx.book.supplement.title)}</a>`;
     $('#toc').innerHTML=output;$('#toc').scrollTop=previousScroll;
     for(const details of $$('details[data-tree-id]',$('#toc')))details.addEventListener('toggle',()=>{if(details.open)collapsed.delete(details.dataset.treeId);else collapsed.add(details.dataset.treeId)});
     const state = ctx.getState();
@@ -134,7 +137,7 @@
     }
   }
   async function enhance(root){if(!ready)return;prepareBlocks(root);decorate(root);paintHighlights();}
-  function getBlock(id){return $$('.reading-block').find(e=>e.dataset.readId===id&&!e.closest('.original-inline,.original-card'));}
+  function getBlock(id){return $$('.reading-block').find(e=>(e.dataset.readId===id||e.dataset.readAlias===id)&&!e.closest('.original-inline,.original-card'));}
   function point(map,offset,forEnd=false){
     for(const e of map.nodes)if(offset>=e.start&&(offset<e.end||(forEnd&&offset===e.end)))return {node:e.node,offset:offset-e.start};
     const last=map.nodes[map.nodes.length-1];return last?{node:last.node,offset:last.node.length}:null;
@@ -164,6 +167,7 @@
   function clearFallback(){for(const mark of $$('.user-highlight')){const parent=mark.parentNode;mark.replaceWith(...mark.childNodes);parent.normalize()}}
   function paintHighlights(){
     if(!ready)return;
+    dismissHighlightActions();
     clearFallback();const ranges=[],fallback=[];
     for(const note of ownNotes())for(const segment of note.segments){const node=getBlock(segment.block);if(!node)continue;const map=blockText(node),position=resolveSegment(segment,map);if(!position)continue;const range=rangeFor(map,position.start,position.end);if(range)ranges.push(range);fallback.push({map,...position})}
     if(window.CSS?.highlights&&window.Highlight){CSS.highlights.set('paper-saved',new Highlight(...ranges));}
@@ -212,15 +216,64 @@
     const next=[...annotations,note];if(!writeStore(NOTE_STORE,next))return;annotations=next;
     window.getSelection()?.removeAllRanges();clearSelection();paintHighlights();ctx.toast('하이라이트를 저장했습니다. 목차 순서로 모아볼 수 있습니다.');
   }
-  function removeHighlight(id){const next=annotations.filter(n=>n.id!==id);if(!writeStore(NOTE_STORE,next))return;annotations=next;paintHighlights();highlightPanel();ctx.toast('하이라이트를 제거했습니다.');}
+  function removeHighlight(id, refreshList = true){const next=annotations.filter(n=>n.id!==id);if(!writeStore(NOTE_STORE,next))return;annotations=next;paintHighlights();if(refreshList)highlightPanel();ctx.toast('하이라이트를 제거했습니다.');}
+  let highlightActions = null;
+  function dismissHighlightActions() {
+    highlightActions?.remove();
+    highlightActions = null;
+  }
+
+  // CSS highlights do not have a clickable DOM node. A paragraph can contain several
+  // notes, so use the same text offsets as paintHighlights and hit-test the actual lines.
+  function onPassageClick(event) {
+    if (highlightActions?.contains(event.target)) return;
+    dismissHighlightActions();
+    if (event.button !== 0 || !window.getSelection()?.isCollapsed ||
+        event.target.closest('a,button,summary,input,.original-inline,.original-card')) return;
+    const block = event.target.closest('#reader .reading-block,#panel-content .reading-block');
+    if (!block) return;
+    const map = blockText(block);
+    const hits = ownNotes().filter(note => note.segments.some(segment => {
+      if (segment.block !== block.dataset.readId && segment.block !== block.dataset.readAlias) return false;
+      const match = resolveSegment(segment, map);
+      if (!match) return false;
+      const range = rangeFor(map, match.start, match.end);
+      return range && [...range.getClientRects()].some(rect => rect.width > 0 && rect.height > 0 &&
+        event.clientX >= rect.left && event.clientX < rect.right && event.clientY >= rect.top && event.clientY < rect.bottom);
+    }));
+    if (!hits.length) return;
+    clearSelection();
+    highlightActions = document.createElement('div');
+    highlightActions.className = 'selection-tools highlight-actions';
+    highlightActions.setAttribute('role', 'group');
+    highlightActions.setAttribute('aria-label', '하이라이트 삭제');
+    for (const note of hits) {
+      const remove = document.createElement('button');
+      remove.type = 'button';
+      remove.textContent = hits.length === 1 ? '하이라이트 삭제' : note.segments[0].quote.slice(0, 18) + ' · 삭제';
+      remove.title = note.segments.map(segment => segment.quote).join(' ');
+      remove.addEventListener('click', action => {
+        action.stopPropagation();
+        removeHighlight(note.id, false);
+      });
+      highlightActions.append(remove);
+    }
+    highlightActions.style.flexDirection = 'column';
+    (block.closest('dialog') || document.body).append(highlightActions);
+    const bounds = highlightActions.getBoundingClientRect();
+    highlightActions.style.left = Math.max(4, Math.min(innerWidth - bounds.width - 4, event.clientX)) + 'px';
+    highlightActions.style.top = Math.max(4, Math.min(innerHeight - bounds.height - 4,
+      event.clientY > bounds.height + 10 ? event.clientY - bounds.height - 6 : event.clientY + 6)) + 'px';
+    highlightActions.firstElementChild.focus({preventScroll:true});
+  }
   function highlightPanel(){
     const notes=ownNotes();let content='<div><p class="panel-help">중요한 문장을 선택한 뒤 <strong>하이라이트</strong>를 누르세요. 저장한 문장은 논문의 장·절·본문 순서로 모입니다.</p>';
     if(!notes.length)content+='<div class="empty-highlights"><span aria-hidden="true">▱</span><h3>아직 저장한 문장이 없습니다.</h3><p>읽다가 다시 보고 싶은 문장에 표시해 보세요.</p></div>';
     let previousSection='';
     for(const note of notes){const info=readingIndex[note.segments[0].block];const section=info?.section||info?.chapter||'';
       if(section!==previousSection){content+=`<h3 class="highlight-section">${esc(formatText(locationInfo(section).title))}</h3>`;previousSection=section;}
-      const sourceLabel=info?.kind==='ai'?'AI 보조 설명':'원문 번역';
-      content+=`<article class="highlight-card" data-highlight-id="${esc(note.id)}"><span class="highlight-source">${sourceLabel}</span><blockquote>${note.segments.map(renderExcerpt).join('<br><br>')}</blockquote><div class="highlight-card-actions"><button data-highlight-goto="${esc(note.id)}">본문 위치로 ↗</button><button data-highlight-remove="${esc(note.id)}" aria-label="하이라이트 제거">제거</button></div></article>`;
+      const sourceLabel=info?.kind==='ai'?(ctx.showAiSourceLabel===false?'':'AI 보조 설명'):'원문 번역';
+      content+=`<article class="highlight-card" data-highlight-id="${esc(note.id)}">${sourceLabel?`<span class="highlight-source">${sourceLabel}</span>`:''}<blockquote>${note.segments.map(renderExcerpt).join('<br><br>')}</blockquote><div class="highlight-card-actions"><button data-highlight-goto="${esc(note.id)}">본문 위치로 ↗</button><button data-highlight-remove="${esc(note.id)}" aria-label="하이라이트 제거">제거</button></div></article>`;
     }
     content+='</div>';panelShell('highlights',`Highlights (하이라이트) · ${notes.length}`,'목차 순서로 모은 나의 문장',content);
   }
@@ -245,6 +298,9 @@
   async function openPanel(id){clearSelection();if(id==='terminology')termPanel();else if(id==='highlights')highlightPanel();else if(id==='library')libraryPanel();}
   function onPanelChange(id){activePanel=id;$('#side-panel').dataset.toolsPanel=id;clearSelection();}
   function events(){
+    document.addEventListener('click', onPassageClick);
+    document.addEventListener('keydown', event => { if (event.key === 'Escape') dismissHighlightActions(); });
+    document.addEventListener('scroll', dismissHighlightActions, true);
     document.addEventListener('click',async event=>{
       const button=event.target.closest('button');if(!button)return;
       if(button.matches('[data-term-toggle]'))toggleTerm(button.dataset.termToggle);

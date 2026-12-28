@@ -7,21 +7,46 @@ const { makePdf } = require('../helpers/makePdf.js');
 
 const MAIN = path.join(__dirname, '..', '..', 'src', 'main', 'main.js');
 
+// 테스트마다 전용 샌드박스(작업 폴더·보관 폴더·제어 소켓·userData)를 쓴다. 앱이 Fit·Sync·배율·보기 형태를
+// 작업 폴더의 프로젝트와 userData(localStorage)에 남기므로, 공유하면 앞 테스트의 상태가 다음 테스트의
+// 시작 상태가 되어 "Fit: ON으로 시작한다" 같은 전제가 실행 순서에 따라 깨진다.
+let box = null;
+const apps = [];
+test.beforeEach(() => {
+  box = fs.mkdtempSync(path.join(os.tmpdir(), 'wc-dual-'));
+  for (const name of ['workspace', 'storage', 'ud']) fs.mkdirSync(path.join(box, name));
+});
+test.afterEach(async () => {
+  for (const app of apps.splice(0)) await app.close().catch(() => {}); // 실패로 남은 앱이 폴더를 붙잡지 않게
+  if (box) fs.rmSync(box, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  box = null;
+});
+// 같은 테스트 안에서 다시 부르면 같은 샌드박스로 열린다(닫았다 다시 여는 회귀가 이것에 기댄다).
+async function launchApp(...files) {
+  const app = await electron.launch({
+    args: [MAIN, `--user-data-dir=${path.join(box, 'ud')}`, ...files],
+    env: {
+      ...process.env,
+      WCOMPARE_WORKSPACE_DIR: path.join(box, 'workspace'),
+      WCOMPARE_STORAGE_DIR: path.join(box, 'storage'),
+      WCOMPARE_CONTROL_SOCKET: path.join(box, 'ipc.sock'),
+    },
+  });
+  apps.push(app);
+  return app;
+}
+
+// 두 파일은 화면은 같되 바이트가 다르다 — 내용이 같으면 앱이 둘을 한 문서로 볼 수 있다.
+// %%EOF 뒤의 주석은 렌더·텍스트·쪽 수에 영향을 주지 않는다.
 function writePair(tag) {
-  const a = path.join(os.tmpdir(), `wc-pdf-a-${tag}.pdf`);
-  const b = path.join(os.tmpdir(), `wc-pdf-b-${tag}.pdf`);
+  const a = path.join(box, `wc-pdf-a-${tag}.pdf`);
+  const b = path.join(box, `wc-pdf-b-${tag}.pdf`);
   fs.writeFileSync(a, makePdf(5, { height: 900 }));
-  fs.writeFileSync(b, makePdf(5, { height: 900 }));
+  fs.writeFileSync(b, Buffer.concat([makePdf(5, { height: 900 }), Buffer.from('\n% wc-pair-b\n', 'latin1')]));
   return { a, b };
 }
 const leftC = '.pdf-pane[data-side=left] .pdf-container';
 const rightC = '.pdf-pane[data-side=right] .pdf-container';
-
-// userData를 이 spec 전용 임시 폴더로 격리한다. 렌더러가 localStorage에 남기는 UI 상태
-// (보기 형태 wc-layout, Night, Dict)가 공유 userData를 타고 다른 spec 실행 결과에서 넘어오면,
-// 요약 패널이 열린 채 시작해 pane 폭이 좁아지고 가로 스크롤 한계값을 쓰는 테스트가 흔들린다.
-const USER_DATA = fs.mkdtempSync(path.join(os.tmpdir(), 'wc-dual-ud-'));
-const launchApp = (a, b) => electron.launch({ args: [MAIN, `--user-data-dir=${USER_DATA}`, a, b] });
 
 test('두 PDF 렌더 + 비율 스크롤 동기(양쪽)', async () => {
   const { a, b } = writePair('sync' + Date.now());
@@ -142,6 +167,34 @@ test('Fit: 줌하면 꺼지고 다시 켜면 너비에 맞춰 복귀', async () 
   fs.rmSync(a, { force: true }); fs.rmSync(b, { force: true });
 });
 
+// 회귀: 서로 다른 두 PDF를 확대(Fit OFF)·Sync OFF로 보다가 닫고 같은 쌍을 다시 열면,
+// 저장된 배율을 되살리는 과정에서 오른쪽 pane이 그려지지 않고 비어 있었다.
+test('회귀: Fit OFF·Sync OFF로 닫은 서로 다른 두 PDF를 다시 열어도 양쪽이 모두 그려진다', async () => {
+  test.setTimeout(90000); // 앱을 두 번 띄운다
+  const a = path.join(box, 'reopen-a.pdf');
+  const b = path.join(box, 'reopen-b.pdf');
+  fs.writeFileSync(a, makePdf(5, { height: 900 }));
+  fs.writeFileSync(b, makePdf(3, { height: 900, lines: 6 })); // 쪽 수도 본문도 다른 문서
+  const canvases = (win) => [leftC, rightC].map((sel) => win.locator(`${sel} canvas`).first());
+
+  let app = await launchApp(a, b);
+  let win = await app.firstWindow();
+  for (const canvas of canvases(win)) await expect(canvas).toBeVisible({ timeout: 20000 });
+  await expect(win.locator('#btn-fit')).toHaveText('Fit: ON');
+  await win.click('#btn-zoom-in');
+  await expect(win.locator('#btn-fit')).toHaveText('Fit: OFF');
+  await win.click('#btn-sync');
+  await expect(win.locator('#btn-sync')).toHaveText('Sync: OFF');
+  await win.waitForTimeout(1500); // 보기 상태 저장은 700ms 디바운스 — 닫기 전에 기록되게 한다
+  await app.close();
+
+  app = await launchApp(a, b); // 같은 쌍, 같은 작업 폴더·프로필
+  win = await app.firstWindow();
+  await expect(win.locator('#btn-fit')).toHaveText('Fit: OFF', { timeout: 20000 }); // 저장된 상태가 되살아났다
+  for (const canvas of canvases(win)) await expect(canvas).toBeVisible({ timeout: 20000 });
+  await app.close();
+});
+
 test('Fit ON이면 창 크기를 바꿔도 너비에 계속 맞춘다 (OFF면 고정)', async () => {
   const { a, b } = writePair('resize' + Date.now());
   const app = await launchApp(a, b);
@@ -174,7 +227,7 @@ test('Sync ON: 확대로 생긴 가로 스크롤도 반대편이 따라온다', 
   const win = await app.firstWindow();
   await win.waitForSelector(`${rightC} canvas`, { timeout: 20000 });
 
-  for (let i = 0; i < 4; i++) await win.click('#btn-zoom-in'); // 가로가 넘치게
+  for (let i = 0; i < 6; i++) await win.click('#btn-zoom-in'); // 작업 폴더가 열려 있어도 300px 이상 가로로 스크롤
   // 중앙확대로 양쪽이 이미 같은 가로 위치에 있으므로, 왼쪽을 다른 값으로 옮긴 뒤
   // 오른쪽이 "따라와 수렴"하는지를 기다린다(align은 rAF 뒤에 일어나 한 프레임 지연).
   await win.evaluate((s) => { document.querySelector(s).scrollLeft = 300; }, leftC);
@@ -280,8 +333,19 @@ test('검색: 양쪽에서 동시에 찾고 일치 수를 보여준다', async (
   await expect(count).toHaveText('L 0/0  R 0/0', { timeout: 10000 });
   await expect(count).toHaveClass(/miss/);
 
-  await win.fill('#pdf-find', '');
-  await expect(count).toHaveText('', { timeout: 10000 }); // 지우면 표시도 사라진다
+  const input = win.locator('#pdf-find');
+  const clear = win.getByRole('button', { name: '검색어 지우기' });
+  await input.fill('Page 3');
+  await expect(count).toHaveText('L 1/1  R 1/1', { timeout: 10000 });
+  await expect(win.locator('.textLayer .highlight').first()).toBeVisible();
+  await clear.click();
+  await expect(input).toHaveValue('');
+  await expect(input).toBeFocused();
+  await expect(clear).toBeHidden();
+  await expect(count).toHaveText('');
+  await expect(win.locator('.textLayer .highlight')).toHaveCount(0);
+  await input.fill('Page 4');
+  await expect(count).toHaveText('L 1/1  R 1/1', { timeout: 10000 });
 
   await app.close();
   fs.rmSync(a, { force: true }); fs.rmSync(b, { force: true });
@@ -335,12 +399,14 @@ test('검색 범위: 전체·좌측·우측에 따라 강조와 이전/다음 �
 test('링크 히스토리: 링크로 튄 뒤 뒤로/앞으로 (버튼 + ⌘←/→)', async () => {
   const a = path.join(os.tmpdir(), `wc-link-${Date.now()}.pdf`);
   fs.writeFileSync(a, makePdf(5, { height: 900, linkTo: 4 })); // 1쪽에 4쪽으로 가는 내부 링크
-  const app = await electron.launch({ args: [MAIN, a] });
+  const app = await launchApp(a);
   const win = await app.firstWindow();
   await win.waitForSelector(`${leftC} canvas`, { timeout: 20000 });
 
   const onPage = (n) => win.waitForFunction(
-    (p) => new RegExp(`L ${p}/5`).test(document.getElementById('pdf-status').textContent || ''),
+    // 단일 PDF 는 상태줄에 L/R 접두사가 없다 → 쪽 입력칸 값과 전체 쪽수로 정확히 확인한다
+    (p) => document.getElementById('pdf-page').value === String(p)
+      && document.getElementById('pdf-total').textContent.trim() === '5',
     n, { timeout: 10000 },
   );
   await onPage(1);
@@ -383,7 +449,7 @@ test('회귀: 텍스트 2개는 diff 모드', async () => {
 test('링크가 평상시에도 눈에 보이고, hover에서 더 진해진다', async () => {
   const a = path.join(os.tmpdir(), `wc-linkvis-${Date.now()}.pdf`);
   fs.writeFileSync(a, makePdf(5, { height: 900, linkTo: 4 }));
-  const app = await electron.launch({ args: [MAIN, `--user-data-dir=${USER_DATA}`, a] });
+  const app = await launchApp(a);
   const win = await app.firstWindow();
   await win.waitForSelector(`${leftC} .annotationLayer a`, { timeout: 20000 });
 
@@ -404,4 +470,41 @@ test('링크가 평상시에도 눈에 보이고, hover에서 더 진해진다',
 
   await app.close();
   fs.rmSync(a, { force: true });
+});
+
+test('번역 PDF 드래그가 가려진 원문의 줄 간격을 따라가지 않는다', async () => {
+  const { execFileSync } = require('node:child_process');
+  const { supported } = require('../../src/main/pdfTranslationLinks');
+  test.skip(!supported, 'requires the bundled PDFium runtime');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wc-layered-selection-'));
+  let app;
+  try {
+    execFileSync(process.env.WCOMPARE_PYTHON || '/usr/bin/python3',
+      [path.join(__dirname, '../helpers/occludedTextFixture.py'), dir], {
+        env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1',
+          PYTHONPATH: path.resolve(__dirname, '../../dist/pdf-links') },
+      });
+    app = await launchApp(path.join(dir, 'layered.pdf'), path.join(dir, 'layered.ko.pdf'));
+    const win = await app.firstWindow();
+    const original = win.locator(leftC + ' .textLayer');
+    const translation = win.locator(rightC + ' .textLayer');
+    await expect(original).toContainText('Underlying English line 6');
+    await expect(translation).toContainText('Visible English label');
+    await expect(translation).not.toContainText('Underlying English');
+    const words = translation.locator('span[role=presentation]').filter({ hasText: '한글' });
+    await expect(words).toHaveCount(6);
+    const start = await words.nth(3).boundingBox();
+    const end = await words.nth(5).boundingBox();
+    await win.mouse.move(start.x + 1, start.y + start.height * .53);
+    await win.mouse.down();
+    await win.mouse.move(end.x + end.width - 1, end.y + end.height * .53, { steps: 16 });
+    await win.mouse.up();
+    const picked = await win.evaluate(() => getSelection().toString());
+    expect(picked).toMatch(/^한글/);
+    expect(picked).toMatch(/선택$/);
+    expect(picked).not.toContain('Underlying');
+  } finally {
+    await app?.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

@@ -1,0 +1,20 @@
+.paper-math math { font-family:"STIX Two Math", math; }
+.paper-math-display {
+  display:block;
+  position:relative;
+  margin:.75em 0;
+  max-width:100%;
+  overflow-x:auto;
+  padding:.25em .2em .45em;
+}
+.paper-math-display:has(.paper-equation-number) { padding-inline:2.5em; }
+.paper-equation-number {
+  position:absolute;
+  inset-inline-end:.15em;
+  top:50%;
+  transform:translateY(-50%);
+  font-size:.86em;
+  white-space:nowrap;
+}
+
+.paper-math-display + img[hidden] { display:none !important; }

@@ -2,7 +2,9 @@
 
 조사일: 2026-07-28 · 대상: transpaper (별도 저장소), PyMuPDF 1.28.0 / MuPDF 1.29.0
 
-## 결론부터
+현재 Apple Silicon용 wcompare는 프로젝트 번역본을 저장하거나 처음 열 때 링크를 번역된 글자 위치에 보정합니다. 아래 기록은 2026년 7월 transpaper 리댁션 조사 결과입니다.
+
+## 당시 조사 결론
 
 원인은 wcompare가 아니라 **transpaper**에 있고, **고칠 수 있습니다.**
 `transpaper/render.py` 에 4줄을 더하면 링크가 100% 살아남습니다 — 실측으로 확인했습니다.

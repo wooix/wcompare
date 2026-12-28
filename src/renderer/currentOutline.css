@@ -1,0 +1,15 @@
+/* 목차에서 지금 보는 쪽이 속한 항목. 왼쪽 강조 막대 + 옅은 바탕 + 가장 진한 글자색 —
+   색에만 기대지 않도록 굵기와 막대를 함께 쓴다. 변수는 두 테마에서 각각 뒤집힌다. */
+.pdf-outline .toc-item[aria-current="location"] {
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  box-shadow: inset 3px 0 0 var(--accent);
+  color: var(--fg-strong);
+  font-weight: 600;
+}
+.pdf-outline .toc-item[aria-current="location"]:hover {
+  background: color-mix(in srgb, var(--accent) 24%, transparent);
+}
+.pdf-outline .toc-item[aria-current="location"] .toc-toggle { color: inherit; }
+@media (forced-colors: active) {
+  .pdf-outline .toc-item[aria-current="location"] { outline: 2px solid Highlight; outline-offset: -2px; }
+}

@@ -1,0 +1,540 @@
+/* src/renderer/workspace.css — 왼쪽 "작업 폴더" 사이드바.
+   색은 전부 modern.css의 테마 변수(--bg-drawer, --fg, --accent …)를 쓰므로 밝은/어두운 테마를 그대로 따른다.
+   폭은 --workspace-width로 바꿀 수 있다(#pdfview나 :root에 지정). */
+.workspace {
+  flex: 0 0 var(--workspace-width, 232px);
+  width: var(--workspace-width, 232px);
+  max-width: 40%;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  box-sizing: border-box;
+  background: var(--bg-drawer, #1b222e);
+  color: var(--fg, #e4eaf3);
+  border-right: 1px solid var(--border-soft, #2e3847);
+  font-size: 12px;
+  line-height: 1.3;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.workspace[hidden] { display: none !important; }
+.workspace button { font: inherit; color: inherit; }
+
+/* 머리줄: 폴더 이름 + 동작 버튼 */
+.workspace-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  height: 30px;
+  padding: 0 4px 0 6px;
+  border-bottom: 1px solid var(--border-faint, #252e3b);
+}
+.workspace-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  padding: 0 4px;
+  border: 0;
+  border-radius: 5px;
+  background: none;
+  font-weight: 600;
+  text-align: left;
+  cursor: default;
+}
+.workspace-title.target { color: var(--accent, #627eea); }
+.workspace-title-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.workspace-actions { flex: none; display: flex; align-items: center; }
+.workspace-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: none;
+  color: var(--fg-subtle, #9caac0);
+  cursor: pointer;
+}
+.workspace-action:hover:not(:disabled),
+.workspace-title:hover { background: var(--bg-btn-hover, #303b4c); color: var(--fg, #e4eaf3); }
+.workspace-action:disabled { opacity: 0.4; cursor: default; }
+.workspace-action.spinning svg { animation: workspace-spin 0.8s linear infinite; }
+@keyframes workspace-spin { to { transform: rotate(360deg); } }
+
+/* 저장 위치 줄 · 정렬 줄 */
+.workspace-dest,
+.workspace-sort {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 4px 0 10px;
+  border-bottom: 1px solid var(--border-faint, #252e3b);
+  color: var(--fg-subtle, #9caac0);
+  font-size: 11px;
+}
+.workspace-dest > .workspace-icon { color: var(--accent, #627eea); }
+.workspace-dest-label,
+.workspace-sort-label { flex: none; }
+.workspace-dest-path {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--fg, #e4eaf3);
+  font-weight: 600;
+}
+.workspace-dest-reset { flex: none; width: 18px; height: 18px; }
+.workspace-dest-reset[hidden] { display: none; }
+.workspace-dest-reset svg { width: 11px; height: 11px; }
+.workspace-sort-button {
+  flex: none;
+  height: 18px;
+  padding: 0 7px;
+  border: 1px solid transparent;
+  border-radius: 9px;
+  background: none;
+  color: var(--fg-subtle, #9caac0);
+  font-size: 11px;
+  cursor: pointer;
+}
+.workspace-sort-button:hover { background: var(--bg-btn-hover, #303b4c); color: var(--fg, #e4eaf3); }
+.workspace-sort-button.on {
+  background: var(--accent-soft, #627eea30);
+  border-color: var(--accent, #627eea);
+  color: var(--fg, #e4eaf3);
+  font-weight: 600;
+}
+.workspace-sort-button:focus-visible,
+.workspace-file-head:focus-visible {
+  outline: 2px solid var(--accent, #627eea);
+  outline-offset: -2px;
+}
+
+/* 프로젝트 정보(트리 아래) */
+.workspace-props {
+  flex: 0 1 auto;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  max-height: 45%;
+  border-top: 1px solid var(--border-soft, #2e3847);
+}
+.workspace-props[hidden] { display: none; }
+.workspace-props-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 4px 0 8px;
+  border-bottom: 1px solid var(--border-faint, #252e3b);
+}
+.workspace-props-head > .workspace-icon { color: var(--accent, #627eea); }
+.workspace-props-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+}
+.workspace-props-count { flex: none; color: var(--fg-subtle, #9caac0); font-size: 11px; }
+.workspace-props-body { flex: 1 1 auto; min-height: 0; overflow: auto; padding: 3px 0; }
+.workspace-props-note { padding: 5px 10px; color: var(--fg-subtle, #9caac0); overflow-wrap: anywhere; }
+.workspace-props-note.error { color: #e0746a; }
+.workspace-file-head {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 22px;
+  padding: 0 8px 0 6px;
+  list-style: none;
+  cursor: pointer;
+  color: var(--fg-muted, #c4cddd);
+}
+.workspace-file-head::-webkit-details-marker { display: none; }
+.workspace-file-head:hover { background: var(--bg-btn-hover, #303b4c); color: var(--fg, #e4eaf3); }
+.workspace-file[open] > .workspace-file-head > .workspace-caret { transform: rotate(90deg); }
+.workspace-file-type {
+  flex: none;
+  max-width: 45%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: var(--accent-soft, #627eea30);
+  color: var(--fg, #e4eaf3);
+  font-size: 10.5px;
+  line-height: 16px;
+}
+.workspace-file-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.workspace-file-missing {
+  flex: none;
+  padding: 0 5px;
+  border: 1px solid currentColor;
+  border-radius: 4px;
+  color: #e0746a;
+  font-size: 10.5px;
+  line-height: 14px;
+}
+.workspace-file.missing .workspace-file-name { color: var(--fg-subtle, #9caac0); text-decoration: line-through; }
+.workspace-file-path {
+  padding: 2px 8px 5px 23px;
+  color: var(--fg-subtle, #9caac0);
+  font-size: 11px;
+  overflow-wrap: anywhere;
+  user-select: text;
+  -webkit-user-select: text;
+  cursor: text;
+}
+/* 있는 경로 = Finder에서 보여 주는 버튼. 글자는 그대로 줄바꿈되고 끌어서 고를 수 있다. */
+button.workspace-file-reveal {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  margin: 0;
+  border: 0;
+  border-radius: 4px;
+  background: none;
+  color: var(--accent, #627eea);
+  font-size: 11px;
+  line-height: inherit;
+  text-align: left;
+  white-space: normal;
+  word-break: normal;
+  text-decoration: underline;
+  text-decoration-color: color-mix(in srgb, currentColor 35%, transparent);
+  text-underline-offset: 2px;
+  opacity: 0.9;
+  cursor: pointer;
+}
+button.workspace-file-reveal:hover { opacity: 1; text-decoration-color: currentColor; background: var(--bg-btn-hover, #303b4c); }
+button.workspace-file-reveal:focus-visible {
+  opacity: 1;
+  outline: 2px solid var(--accent, #627eea);
+  outline-offset: -2px;
+}
+button.workspace-file-reveal[data-busy] { cursor: progress; }
+:root[data-theme="light"] .workspace-file-missing,
+:root[data-theme="light"] .workspace-props-note.error { color: #b3372c; }
+
+/* 트리 */
+.workspace-tree {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  padding: 4px 0;
+}
+.workspace-row,
+.workspace-create,
+.workspace-note {
+  --ws-depth: 0;
+  box-sizing: border-box;
+  width: 100%;
+  padding: 0 8px 0 calc(6px + var(--ws-depth) * 12px);
+}
+.workspace-row,
+.workspace-create {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  height: 23px;
+}
+.workspace-row {
+  border: 0;
+  background: none;
+  text-align: left;
+  cursor: pointer;
+  color: var(--fg-muted, #c4cddd);
+}
+.workspace-row:hover { background: var(--bg-btn-hover, #303b4c); color: var(--fg, #e4eaf3); }
+.workspace-row.selected { background: var(--accent-soft, #627eea30); color: var(--fg, #e4eaf3); }
+.workspace-row.active .workspace-name { color: var(--accent, #627eea); font-weight: 600; }
+.workspace-row.target .workspace-icon { color: var(--accent, #627eea); }
+.workspace-row.target { box-shadow: inset 2px 0 0 var(--accent, #627eea); }
+.workspace-row.inspected:not(.selected) { background: var(--accent-soft, #627eea30); }
+.workspace-row[data-kind="pdf"] .workspace-name { color: var(--fg-subtle, #9caac0); }
+.workspace-row:focus-visible,
+.workspace-title:focus-visible,
+.workspace-action:focus-visible {
+  outline: 2px solid var(--accent, #627eea);
+  outline-offset: -2px;
+}
+.workspace-caret,
+.workspace-icon {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+}
+.workspace-caret { width: 12px; color: var(--fg-subtle, #9caac0); transition: transform 0.12s ease; }
+.workspace-caret svg { width: 12px; height: 12px; }
+.workspace-row.open > .workspace-caret { transform: rotate(90deg); }
+.workspace-icon { color: var(--fg-subtle, #9caac0); }
+.workspace-row[data-kind="dir"] { color: var(--fg, #e4eaf3); }
+.workspace-row[data-kind="pdf"] .workspace-icon { color: #d9695f; }
+.workspace-row[data-kind="bundle"] .workspace-icon,
+.workspace-row[data-kind="project"] .workspace-icon { color: var(--accent, #627eea); }
+.workspace-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 완료한 프로젝트의 ✅ — 폭이 고정이라 긴 이름은 이름 쪽만 말줄임된다 */
+.workspace-done { flex: none; font-size: 11px; line-height: 1; }
+
+/* 작업 폴더의 항목 메뉴와 이름 변경 */
+.workspace-more {
+  display: none;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 19px;
+  border-radius: 4px;
+}
+.workspace-row:is(:hover, :focus-visible, .selected) .workspace-more { display: inline-flex; }
+.workspace-more:hover { background: var(--accent-soft, #627eea30); color: var(--accent, #627eea); }
+.workspace-extension { font-size: 11px; color: var(--fg-subtle, #9caac0); }
+.workspace-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 19px;
+  padding: 0 5px;
+  border: 1px solid var(--accent, #627eea);
+  border-radius: 4px;
+  background: var(--bg-input, #1b212c);
+  color: var(--fg, #e4eaf3);
+  font: inherit;
+  outline: none;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+/* 여러 항목 선택 · 잘라내기/복사 표시 · 끌어서 놓기 */
+.workspace { position: relative; }
+.workspace.busy .workspace-tree { cursor: progress; }
+.workspace-collapse-all { flex: none; width: 18px; height: 18px; margin-left: auto; }
+.workspace-collapse-all svg { width: 12px; height: 12px; }
+.workspace-row.picked { box-shadow: inset 2px 0 0 var(--accent, #627eea); }
+.workspace-row.cut { opacity: 0.5; }
+.workspace-row.cut .workspace-name { font-style: italic; }
+.workspace-row.copied .workspace-name { text-decoration: underline dotted; text-underline-offset: 2px; }
+.workspace-row.dragging { opacity: 0.4; }
+.workspace-row.drop-target,
+.workspace-title.drop-target {
+  background: var(--accent-soft, #627eea30);
+  color: var(--fg, #e4eaf3);
+  outline: 2px solid var(--accent, #627eea);
+  outline-offset: -2px;
+}
+.workspace-tree.drop-root {
+  background: var(--accent-soft, #627eea30);
+  box-shadow: inset 0 0 0 2px var(--accent, #627eea);
+}
+.workspace.dragging-items .workspace-more { display: none; }
+.workspace.drag-copy .workspace-row.dragging { opacity: 0.75; }
+.workspace-drag-ghost {
+  position: fixed;
+  top: -200px;
+  left: -200px;
+  padding: 3px 10px;
+  border-radius: 10px;
+  background: var(--accent, #627eea);
+  color: #fff;
+  font: 600 12px/1.4 system-ui, sans-serif;
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+/* "이동할 폴더" 선택기(사이드바 위에 겹쳐 띄운다) */
+.workspace-picker {
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  display: flex;
+  flex-direction: column;
+  padding: 34px 8px 8px;
+  box-sizing: border-box;
+  background: rgba(0, 0, 0, 0.35);
+}
+.workspace-picker[hidden] { display: none; }
+.workspace-picker-panel {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  max-height: 100%;
+  border: 1px solid var(--border-soft, #2e3847);
+  border-radius: 8px;
+  background: var(--bg-drawer, #1b222e);
+  color: var(--fg, #e4eaf3);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+  overflow: hidden;
+}
+.workspace-picker-title { flex: none; padding: 8px 10px 4px; font-weight: 600; }
+.workspace-picker-bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 8px 6px;
+  border-bottom: 1px solid var(--border-faint, #252e3b);
+}
+.workspace-picker-path {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--fg-muted, #c4cddd);
+  font-size: 11px;
+}
+.workspace-picker-up,
+.workspace-picker-cancel,
+.workspace-picker-ok {
+  flex: none;
+  height: 22px;
+  padding: 0 9px;
+  border: 1px solid var(--border-soft, #2e3847);
+  border-radius: 5px;
+  background: none;
+  cursor: pointer;
+}
+.workspace-picker-up { height: 20px; padding: 0 6px; font-size: 11px; }
+.workspace-picker-up:disabled { opacity: 0.4; cursor: default; }
+.workspace-picker-up:hover:not(:disabled),
+.workspace-picker-cancel:hover { background: var(--bg-btn-hover, #303b4c); }
+.workspace-picker-ok {
+  border-color: var(--accent, #627eea);
+  background: var(--accent, #627eea);
+  color: #fff !important;
+  font-weight: 600;
+}
+.workspace-picker-ok:hover { filter: brightness(1.1); }
+.workspace-picker-list {
+  flex: 1 1 auto;
+  min-height: 46px;
+  overflow: auto;
+  padding: 3px 0;
+  outline: none;
+}
+.workspace-picker-list:focus-visible { box-shadow: inset 0 0 0 2px var(--accent, #627eea); }
+.workspace-picker-option {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 23px;
+  padding: 0 10px;
+  cursor: pointer;
+  color: var(--fg-muted, #c4cddd);
+}
+.workspace-picker-option:hover { background: var(--bg-btn-hover, #303b4c); color: var(--fg, #e4eaf3); }
+.workspace-picker-option.on { background: var(--accent-soft, #627eea30); color: var(--fg, #e4eaf3); }
+.workspace-picker-icon { flex: none; display: inline-flex; color: var(--accent, #627eea); }
+.workspace-picker-name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.workspace-picker-note { padding: 6px 10px; color: var(--fg-subtle, #9caac0); overflow-wrap: anywhere; }
+.workspace-picker-note.error { color: #e0746a; }
+:root[data-theme="light"] .workspace-picker-note.error { color: #b3372c; }
+:root[data-theme="light"] .workspace-picker { background: rgba(60, 70, 90, 0.25); }
+.workspace-picker-hint {
+  flex: none;
+  padding: 4px 10px;
+  border-top: 1px solid var(--border-faint, #252e3b);
+  color: var(--fg-subtle, #9caac0);
+  font-size: 10.5px;
+  line-height: 1.4;
+}
+.workspace-picker-foot { flex: none; display: flex; justify-content: flex-end; gap: 6px; padding: 6px 8px 8px; }
+.workspace-picker-up:focus-visible,
+.workspace-picker-cancel:focus-visible,
+.workspace-picker-ok:focus-visible { outline: 2px solid var(--accent, #627eea); outline-offset: 1px; }
+
+/* 안내 문구(비어 있음, 불러오는 중, 오류) */
+.workspace-note {
+  padding-top: 4px;
+  padding-bottom: 4px;
+  padding-left: calc(24px + var(--ws-depth) * 12px);
+  color: var(--fg-subtle, #9caac0);
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.workspace-note.error { color: #e0746a; }
+
+/* 작업 폴더 접근 차단(EPERM/EACCES) 안내와 복구 버튼 */
+.workspace-denied {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 10px 10px 10px 12px;
+  line-height: 1.45;
+}
+.workspace-denied-title { font-weight: 600; }
+.workspace-denied-text,
+.workspace-denied-hint { color: var(--fg-subtle, #9caac0); }
+.workspace-denied-hint { font-weight: 600; }
+.workspace-denied-detail { font-size: 10px; opacity: 0.7; }
+.workspace-grant {
+  padding: 4px 10px;
+  border: 1px solid currentColor;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--accent, #6ea8fe);
+  font: inherit;
+  cursor: pointer;
+}
+.workspace-grant:hover { background: rgba(110, 168, 254, 0.12); }
+.workspace-grant:focus-visible { outline: 2px solid var(--accent, #6ea8fe); outline-offset: 1px; }
+.workspace-grant[aria-busy="true"] { opacity: 0.6; pointer-events: none; }
+
+/* 아래 상태 줄 */
+.workspace-status {
+  flex: none;
+  padding: 4px 8px;
+  border-top: 1px solid var(--border-faint, #252e3b);
+  color: var(--fg-subtle, #9caac0);
+  font-size: 11px;
+  overflow-wrap: anywhere;
+  max-height: 5.2em;
+  overflow: hidden;
+}
+.workspace-status:empty { display: none; }
+.workspace-status.error { color: #e0746a; }
+:root[data-theme="light"] .workspace-status.error,
+:root[data-theme="light"] .workspace-note.error { color: #b3372c; }
+:root[data-theme="light"] .workspace-row[data-kind="pdf"] .workspace-icon { color: #c2463b; }
+
+@media (prefers-reduced-motion: reduce) {
+  .workspace-caret { transition: none; }
+  .workspace-action.spinning svg { animation: none; }
+}
+
+/* 좁은 창에서는 필요할 때만 파일 트리를 PDF 위에 띄운다. */
+@media (max-width: 840px) {
+  #pdfview { position:relative; }
+  #pdf-workspace { position:absolute; inset:0 auto 0 0; z-index:20; max-width:90%;
+    box-shadow:4px 0 14px #0002; }
+}

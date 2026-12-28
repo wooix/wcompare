@@ -10,6 +10,66 @@ const MAX_RECTS = 500;
 const KINDS = new Set(['highlight', 'underline']);
 
 const clamp01 = (n) => (Number.isFinite(n) ? Math.min(1, Math.max(0, n)) : 0);
+const MAX_URL = 2048;
+const MAX_ZOOM = 64;
+const MAX_PAGE = 1000000;
+const VIEW_ENUMS = {
+  layout: ['original', 'compare', 'explain', 'interpret'],
+  orientation: ['horizontal', 'vertical'], // 대조의 좌우/상하 배치. 없으면 좌우
+
+  scroll: ['continuous', 'page'],
+  notesTab: ['general', 'review', 'page', 'chat', 'study'],
+  representative: ['left', 'right'],
+  summaryTab: ['overview', 'narrative', 'sections', 'flow'],
+};
+// resume: 렌더러가 자동 저장한 보기 상태라는 표시. 없으면 저장된 값은 기본값일 뿐이라 다시 열 때 강제하지 않는다.
+const VIEW_BOOLEANS = ['summary', 'notes', 'done', 'night', 'resume'];
+
+// 강의 영상 주소. http(s)만, 계정 정보가 들어 있지 않은 것만 받는다. 통과하면 정규화한 주소, 아니면 null.
+function cleanVideoUrl(value) {
+  if (typeof value !== 'string' || !value || value.length > MAX_URL) return null;
+  try {
+    const url = new URL(value.trim());
+    if (!['http:', 'https:'].includes(url.protocol) || !url.hostname || url.username || url.password) return null;
+    return url.href.length <= MAX_URL ? url.href : null;
+  } catch { return null; }
+}
+
+// 있어도 되고 없어도 되는 보기 필드. 값이 올바른 것만 옮긴다.
+function optionalView(view) {
+  const out = {};
+  if (!view || typeof view !== 'object') return out;
+  for (const [key, values] of Object.entries(VIEW_ENUMS)) if (values.includes(view[key])) out[key] = view[key];
+  for (const key of VIEW_BOOLEANS) if (typeof view[key] === 'boolean') out[key] = view[key];
+  if (typeof view.zoom === 'number' && Number.isFinite(view.zoom) && view.zoom > 0 && view.zoom <= MAX_ZOOM) out.zoom = view.zoom;
+  const videoUrl = cleanVideoUrl(view.videoUrl);
+  if (videoUrl) out.videoUrl = videoUrl;
+  return out;
+}
+
+const pdfView = view => ({
+  sync: view?.sync !== false,
+  fit: view?.fit !== false,
+  page: { left: view?.page?.left || 1, right: view?.page?.right || 1 },
+  ...optionalView(view),
+});
+
+// 부분 갱신(patch)에서 받아들이는 키와 값. 기본값을 채우지 않고, 올바른 키만 남긴다.
+// videoUrl ''은 "지운다"는 뜻이다.
+function viewPatch(patch) {
+  if (!patch || typeof patch !== 'object' || Array.isArray(patch)) return {};
+  const out = optionalView(patch);
+  for (const key of ['sync', 'fit']) if (typeof patch[key] === 'boolean') out[key] = patch[key];
+  if (patch.videoUrl === '') out.videoUrl = '';
+  if (patch.page && typeof patch.page === 'object') {
+    const page = {};
+    for (const side of ['left', 'right']) {
+      if (Number.isSafeInteger(patch.page[side]) && patch.page[side] >= 1 && patch.page[side] <= MAX_PAGE) page[side] = patch.page[side];
+    }
+    if (Object.keys(page).length) out.page = page;
+  }
+  return out;
+}
 
 // 프로젝트 파일은 "신뢰할 수 없는 데이터"다(메일·git으로 유통된다) → 전부 다시 만든다.
 function sanitizeMarkers(raw) {
@@ -44,14 +104,8 @@ function serialize(snapshot, projectPath) {
       left: fileEntry(snapshot.files?.left),
       right: fileEntry(snapshot.files?.right),
     },
-    view: {
-      sync: snapshot.view?.sync !== false,
-      fit: snapshot.view?.fit !== false,
-      page: {
-        left: snapshot.view?.page?.left || 1,
-        right: snapshot.view?.page?.right || 1,
-      },
-    },
+    view: pdfView(snapshot.view),
+    ...(snapshot.managedMarkers && { managedMarkers: true }),
     markers: {
       left: sanitizeMarkers(snapshot.markers?.left),
       right: sanitizeMarkers(snapshot.markers?.right),
@@ -73,6 +127,22 @@ function resolveEntry(entry, dir) {
   if (typeof entry.abs === 'string' && entry.abs) cands.push(entry.abs);
   for (const c of cands) {
     try { if (fs.statSync(c).isFile()) return { path: c, missing: false }; } catch { /* 다음 후보 */ }
+  }
+  // 다른 Mac에서 .wcproj만 하위 폴더로 옮기면 rel의 깊이와 abs의 홈 경로가 모두 달라진다.
+  // 이 경우에만 고정된 stash 형식의 PDF를 가장 가까운 상위 작업 폴더에서 찾는다.
+  for (const c of cands) {
+    const match = c.match(/\/stash\/([a-f0-9]{64})\/(original|translation)\/([^/]+\.pdf)$/i);
+    if (!match) continue;
+    for (let base = dir; base !== path.dirname(base); base = path.dirname(base)) {
+      const stash = path.join(base, 'stash');
+      const file = path.join(stash, match[1], match[2], match[3]);
+      try {
+        if (fs.lstatSync(stash).isDirectory() && fs.statSync(file).isFile()
+            && fs.realpathSync(file) === path.join(fs.realpathSync(base), path.relative(base, file))) {
+          return { path: file, missing: false };
+        }
+      } catch { /* 다음 상위 폴더 */ }
+    }
   }
   return cands.length ? { path: cands[cands.length - 1], missing: true } : null;
 }
@@ -96,11 +166,8 @@ function parse(text, projectPath) {
     projectPath: path.resolve(projectPath),
     mode: raw.mode === 'pdf' ? 'pdf' : 'diff',
     files: { left, right }, // { path, missing } | null
-    view: {
-      sync: raw.view?.sync !== false,
-      fit: raw.view?.fit !== false,
-      page: { left: raw.view?.page?.left || 1, right: raw.view?.page?.right || 1 },
-    },
+    view: pdfView(raw.view),
+    managedMarkers: raw.managedMarkers === true,
     markers: {
       left: sanitizeMarkers(raw.markers?.left),
       right: sanitizeMarkers(raw.markers?.right),
@@ -108,4 +175,4 @@ function parse(text, projectPath) {
   };
 }
 
-module.exports = { serialize, parse, sanitizeMarkers, FORMAT, VERSION, MAX_BYTES };
+module.exports = { serialize, parse, sanitizeMarkers, pdfView, viewPatch, cleanVideoUrl, FORMAT, VERSION, MAX_BYTES };

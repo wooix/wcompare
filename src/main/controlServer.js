@@ -70,13 +70,13 @@ function createControlServer({ app, BrowserWindow, ipcMain, createWindow, settin
       win.show(); win.focus();
       return { window_id: win.id, path: filePath, url: pdfUrl, cached: !!file.reused, state: await request(win, 'state') };
     },
-    async start_job({ window_id, operation, force = false, kinds }) {
+    async start_job({ window_id, operation, force = false, kinds, kind }) {
       if (!['translate', 'explain', 'summarize'].includes(operation)) throw new Error('지원하지 않는 작업입니다.');
       const win = selectWindow(window_id);
       const state = await request(win, 'state');
       if (!state.files.length) throw new Error('먼저 arXiv 논문 또는 PDF를 여세요.');
       return jobs.start(win.id, operation,
-        () => request(win, operation, { force: force === true, kinds }, 60 * 60 * 1000),
+        () => request(win, operation, { force: force === true, kinds, kind }, 60 * 60 * 1000),
         () => request(win, 'cancel', { operation }));
     },
     get_job: ({ job_id }) => jobs.get(job_id),

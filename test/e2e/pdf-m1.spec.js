@@ -1,4 +1,4 @@
-// test/e2e/pdf-m1.spec.js — M1 quick wins + 미러 점프(3.2) + TOC 패널.
+// test/e2e/pdf-m1.spec.js — M1 quick wins + 미러 점프(3.2) + TOC(탐색기의 목차 탭).
 // 미러 점프의 전제: 원문↔번역본(<이름>.pdf ↔ <이름>.ko.pdf)은 페이지 지오메트리를 공유한다.
 const { test, expect, _electron: electron } = require('@playwright/test');
 const path = require('node:path');
@@ -78,88 +78,128 @@ test('미러 점프: Alt+클릭으로 반대편이 같은 위치로 이동하고
   fs.rmSync(a, { force: true }); fs.rmSync(ko, { force: true });
 });
 
-test('TOC 패널: 목차가 뜨고 클릭하면 그 페이지로 이동하며 히스토리에 쌓인다', async () => {
-  const a = path.join(os.tmpdir(), `wc-m1-toc-${Date.now()}.pdf`);
-  fs.writeFileSync(a, makePdf(5, { height: 900, outline: true }));
-  const app = await electron.launch({ args: [MAIN, `--user-data-dir=${USER_DATA}`, a] });
+// ----- 목차(TOC) — 왼쪽 탐색기(#pdf-workspace)의 'TOC' 탭 -----
+// 목차는 예전의 별도 드로어(툴바 #btn-toc)가 아니라 탐색기 안의 탭이다. 탐색기 접힘 상태는 설정에,
+// 폭은 localStorage에 남으므로 이 테스트들은 실행마다 전용 프로필·작업 폴더·제어 소켓을 쓴다.
+async function launchWithNavigator(tag, pdfs) {
+  const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), `wc-m1-${tag}-`)));
+  const files = pdfs.map((bytes, i) => {
+    const file = path.join(home, `doc-${i}.pdf`);
+    fs.writeFileSync(file, bytes);
+    return file;
+  });
+  fs.mkdirSync(path.join(home, 'workspace'));
+  const app = await electron.launch({
+    args: [MAIN, `--user-data-dir=${path.join(home, 'profile')}`, ...files],
+    env: { ...process.env, WCOMPARE_STORAGE_DIR: path.join(home, 'local'),
+      WCOMPARE_WORKSPACE_DIR: path.join(home, 'workspace'), WCOMPARE_CONTROL_SOCKET: path.join(home, 'ipc.sock') },
+  });
   const win = await app.firstWindow();
+  // 좁은 창(840px 이하)에서는 탐색기가 overlay로 바뀌어 접힌 채 시작한다 — 도킹 폭을 보장한다.
+  await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setContentSize(1280, 800));
+  await expect.poll(() => win.evaluate(() => innerWidth)).toBeGreaterThan(1000);
   await win.waitForSelector(`${L} .textLayer span`, { timeout: 20000 });
+  // 새 프로필의 기본값: 탐색기가 펼쳐져 있고 '폴더' 탭이 선택돼 있다.
+  await expect(win.locator('#nav-collapse')).toHaveAttribute('aria-expanded', 'true');
+  await expect(win.locator('#nav-tab-folder')).toHaveAttribute('aria-selected', 'true');
+  await win.waitForTimeout(300); // 탐색기가 펼쳐진 뒤의 fit 재배치가 끝난 폭을 기준으로 잰다
+  const close = async () => { await app.close(); fs.rmSync(home, { recursive: true, force: true }); };
+  return { app, win, close };
+}
 
-  const pageW = () => win.locator(`${L} .pdfViewer .page`).first().evaluate((el) => el.clientWidth);
-  const before = await pageW();
+test('TOC 탭: 목차가 뜨고 클릭하면 그 페이지로 이동하며 히스토리에 쌓인다', async () => {
+  const { win, close } = await launchWithNavigator('toc', [makePdf(5, { height: 900, outline: true })]);
+  try {
+    const pageW = () => win.locator(`${L} .pdfViewer .page`).first().evaluate((el) => el.clientWidth);
+    const before = await pageW();
 
-  await win.click('#btn-toc');
-  await expect(win.locator('.pdf-outline')).toBeVisible();
-  await expect(win.locator('.pdf-outline .toc-item')).toHaveCount(5);
-  // 드로어는 겹치지 않고 pane을 나눈다 → fit(page-width)이 좁아진 폭으로 재계산된다
-  await expect.poll(pageW, { timeout: 5000 }).toBeLessThan(before);
+    // PDF 화면에는 툴바 TOC 버튼이 없다 — 목차로 가는 길은 탐색기 탭 하나다.
+    await expect(win.locator('#btn-toc')).toBeHidden();
+    await expect(win.locator('.pdf-outline')).toBeHidden(); // '폴더' 탭이 기본이라 목차 패널은 가려져 있다
+    await expect(win.locator('#pdfview.outline-open')).toHaveCount(0);
 
-  await win.locator('.pdf-outline .toc-item', { hasText: 'Section 4' }).click();
-  await expect(win.locator('#pdf-page')).toHaveValue('4', { timeout: 5000 });
-  await expect(win.locator('#btn-back')).toBeEnabled(); // goToDestination 경유 → 히스토리 자동 연동
+    await win.click('#nav-tab-toc');
+    await expect(win.locator('#nav-tab-toc')).toHaveAttribute('aria-selected', 'true');
+    await expect(win.locator('.pdf-outline')).toBeVisible();
+    await expect(win.locator('.pdf-outline .toc-item')).toHaveCount(5);
+    await expect(win.locator('#pdfview.outline-open')).toHaveCount(1);
+    // 목차는 탐색기 안에서 폴더 자리를 대신할 뿐, 열을 더 차지하지 않는다 → 페이지 폭이 그대로다
+    // (예전 드로어는 pane을 나눠 fit 폭을 좁혔다).
+    await win.waitForTimeout(300);
+    expect(Math.abs((await pageW()) - before)).toBeLessThanOrEqual(1);
 
-  await win.click('#btn-toc'); // 닫으면 폭 복원
-  await expect(win.locator('.pdf-outline')).toBeHidden();
-  await expect.poll(pageW, { timeout: 5000 }).toBeGreaterThanOrEqual(before - 2);
+    await win.locator('.pdf-outline .toc-item', { hasText: 'Section 4' }).click();
+    await expect(win.locator('#pdf-page')).toHaveValue('4', { timeout: 5000 });
+    await expect(win.locator('#btn-back')).toBeEnabled(); // goToDestination 경유 → 히스토리 자동 연동
 
-  await app.close();
-  fs.rmSync(a, { force: true });
+    // 탐색기를 접으면 목차도 함께 사라지고, 그 폭만큼 fit(page-width)이 넓어진다.
+    await win.click('#nav-collapse');
+    await expect(win.locator('#nav-collapse')).toHaveAttribute('aria-expanded', 'false');
+    await expect(win.locator('.pdf-outline')).toBeHidden();
+    await expect(win.locator('#pdfview.outline-open')).toHaveCount(0);
+    await expect.poll(pageW, { timeout: 5000 }).toBeGreaterThan(before);
+    await expect(win.locator('#pdf-page')).toHaveValue('4'); // 접어도 읽던 쪽은 그대로
+
+    // 다시 펼치면 마지막 탭(TOC)과 폭이 돌아온다.
+    await win.click('#nav-collapse');
+    await expect(win.locator('.pdf-outline .toc-item')).toHaveCount(5);
+    await expect(win.locator('.pdf-outline')).toBeVisible();
+    await expect.poll(pageW, { timeout: 5000 }).toBeLessThanOrEqual(before + 1);
+  } finally {
+    await close();
+  }
 });
 
-test('목차 없는 PDF는 TOC 패널에 (목차 없음)을 보여준다', async () => {
-  const a = path.join(os.tmpdir(), `wc-m1-notoc-${Date.now()}.pdf`);
-  fs.writeFileSync(a, makePdf(2, { height: 900 }));
-  const app = await electron.launch({ args: [MAIN, `--user-data-dir=${USER_DATA}`, a] });
-  const win = await app.firstWindow();
-  await win.waitForSelector(`${L} canvas`, { timeout: 20000 });
-
-  await win.click('#btn-toc');
-  await expect(win.locator('.pdf-outline .toc-empty')).toHaveText('(목차 없음)');
-
-  await app.close();
-  fs.rmSync(a, { force: true });
+test('목차 없는 PDF는 TOC 탭에 (목차 없음)을 보여준다', async () => {
+  const { win, close } = await launchWithNavigator('notoc', [makePdf(2, { height: 900 })]);
+  try {
+    await win.click('#nav-tab-toc');
+    await expect(win.locator('.pdf-outline .toc-empty')).toBeVisible();
+    await expect(win.locator('.pdf-outline .toc-empty')).toHaveText('(목차 없음)');
+    await expect(win.locator('.pdf-outline .toc-item')).toHaveCount(0);
+  } finally {
+    await close();
+  }
 });
 
-test('TOC 드로어는 왼쪽 pane에만 열린다 (양쪽에 PDF가 있어도)', async () => {
-  // 왼쪽 전용 규칙은 diff 모드의 md TOC와 PDF 모드가 같아야 한다. 예전에는 setOutline이 두 pane을
-  // 모두 켜서 오른쪽에도 드로어가 떴다 — 오른쪽은 대조 대상일 뿐 순서대로 읽어 내려가는 문서가
-  // 아니라, 양쪽에 띄우면 좁아진 폭만 두 번 잃는다.
-  const a = path.join(os.tmpdir(), `wc-m1-rtoc-a-${Date.now()}.pdf`);
-  const b = path.join(os.tmpdir(), `wc-m1-rtoc-b-${Date.now()}.pdf`);
-  fs.writeFileSync(a, makePdf(3, { height: 900, outline: true }));
-  fs.writeFileSync(b, makePdf(3, { height: 900, outline: true }));
-  const app = await electron.launch({ args: [MAIN, `--user-data-dir=${USER_DATA}`, a, b] });
-  const win = await app.firstWindow();
-  await win.waitForSelector(`${R} canvas`, { timeout: 20000 });
+test('목차는 탐색기 안에 하나뿐이고 왼쪽 문서를 따른다 (양쪽에 PDF가 있어도)', async () => {
+  // 왼쪽 전용 규칙은 diff 모드의 md TOC와 PDF 모드가 같아야 한다. 오른쪽은 대조 대상일 뿐 순서대로
+  // 읽어 내려가는 문서가 아니다. 쪽수를 다르게 해서 '어느 문서의 목차인지'를 항목 수로 구별한다.
+  const { win, close } = await launchWithNavigator('rtoc', [
+    makePdf(3, { height: 900, outline: true }), makePdf(4, { height: 900, outline: true })]);
+  try {
+    await win.waitForSelector(`${R} canvas`, { timeout: 20000 });
 
-  await win.click('#btn-toc');
-  await expect(win.locator('.pdf-outline')).toBeVisible();
-  // 드로어 '개수'로 센다 — toBeHidden()은 DOM에 없는 요소에도 참이라, 승격 뒤에는 감시가 죽는다.
-  await expect(win.locator('#pdfview.outline-open')).toHaveCount(1);
-  await expect(win.locator('.pdf-outline')).toHaveCount(1); // 앱 전체에 하나뿐이다
-  // pane 안에는 목차가 남아 있지 않다(4열 재편으로 밖으로 나갔다).
-  await expect(win.locator(`${L} .pdf-outline`)).toHaveCount(0);
-  await expect(win.locator(`${R} .pdf-outline`)).toHaveCount(0);
+    await win.click('#nav-tab-toc');
+    await expect(win.locator('.pdf-outline')).toBeVisible();
+    // '개수'로 센다 — toBeHidden()은 DOM에 없는 요소에도 참이라, 승격 뒤에는 감시가 죽는다.
+    await expect(win.locator('#pdfview.outline-open')).toHaveCount(1);
+    await expect(win.locator('.pdf-outline')).toHaveCount(1); // 앱 전체에 하나뿐이다
+    await expect(win.locator('#pdf-workspace .pdf-outline')).toHaveCount(1); // 그 하나가 탐색기 안에 있다
+    await expect(win.locator(`${L} .pdf-outline`)).toHaveCount(0);
+    await expect(win.locator(`${R} .pdf-outline`)).toHaveCount(0);
+    await expect(win.locator('.pdf-outline .toc-item')).toHaveCount(3); // 왼쪽(3쪽) 문서의 목차
 
-  // 목차는 두 pane '왼쪽 바깥'에 온다 — 뷰어를 가리지 않고 첫 열을 차지한다.
-  const outline = await win.locator('.pdf-outline').boundingBox();
-  const lHost = await win.locator(`${L} .pdf-viewer-host`).boundingBox();
-  expect(outline.x).toBeLessThan(lHost.x);
+    // 목차는 두 pane '왼쪽 바깥'에 온다 — 뷰어를 가리지 않는다.
+    const outline = await win.locator('.pdf-outline').boundingBox();
+    const lHost = await win.locator(`${L} .pdf-viewer-host`).boundingBox();
+    expect(outline.x + outline.width).toBeLessThanOrEqual(lHost.x + 1);
 
-  // 목표의 핵심: 두 뷰어 폭이 같다. 목차를 연 상태에서도 성립해야 한다
-  // (예전에는 목차가 든 pane만 200px 좁아져 같은 페이지가 서로 다른 배율로 보였다).
-  const lPane = await win.locator(L).boundingBox();
-  const rPane = await win.locator(R).boundingBox();
-  expect(Math.abs(lPane.width - rPane.width)).toBeLessThanOrEqual(2);
+    // 두 뷰어 폭이 같다. 목차를 연 상태에서도 성립해야 한다.
+    const lPane = await win.locator(L).boundingBox();
+    const rPane = await win.locator(R).boundingBox();
+    expect(Math.abs(lPane.width - rPane.width)).toBeLessThanOrEqual(2);
 
-  // 좌우를 바꿔도 목차는 여전히 왼쪽에만 — 문서 교체 경로에서도 규칙이 유지된다.
-  await win.click('#btn-switch');
-  await expect(win.locator('#pdfview.outline-open')).toHaveCount(1);
-  await expect(win.locator('.pdf-outline')).toHaveCount(1); // 드로어는 앱 전체에 하나뿐이다
-  await expect(win.locator('.pdf-outline')).toBeVisible();
-
-  await app.close();
-  fs.rmSync(a, { force: true }); fs.rmSync(b, { force: true });
+    // 좌우를 바꾸면 목차도 새 왼쪽(4쪽) 문서의 것으로 바뀐다 — 낡은 목차가 남지 않는다.
+    await win.click('#btn-switch');
+    await expect(win.locator('.pdf-outline .toc-item')).toHaveCount(4);
+    await expect(win.locator('#pdfview.outline-open')).toHaveCount(1);
+    await expect(win.locator('.pdf-outline')).toHaveCount(1);
+    await expect(win.locator('.pdf-outline')).toBeVisible();
+    await expect(win.locator('#nav-tab-toc')).toHaveAttribute('aria-selected', 'true');
+  } finally {
+    await close();
+  }
 });
 
 test('전체 텍스트 복사 IPC: main 경유로 클립보드에 기록된다', async () => {

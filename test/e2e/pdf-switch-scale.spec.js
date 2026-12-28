@@ -9,18 +9,43 @@ const { makePdf } = require('../helpers/makePdf.js');
 
 const MAIN = path.join(__dirname, '..', '..', 'src', 'main', 'main.js');
 
-// e2e 공통: 렌더러가 localStorage에 남기는 UI 상태(보기 형태 wc-layout, Night, Dict)가
-// spec 사이로 새지 않도록 userData를 이 파일 전용 임시 폴더로 격리한다. 공유 프로필을 쓰면
-// 요약 패널이 열린 채로 시작해 pane 폭이 달라지고, 배율·스크롤을 재는 테스트가 실행 순서에 따라 흔들린다.
-const USER_DATA = fs.mkdtempSync(path.join(os.tmpdir(), 'wc-ud-'));
+// 테스트마다 전용 샌드박스(작업 폴더·보관 폴더·제어 소켓·userData)를 쓴다. 앱이 Fit·Sync·배율·보기 형태를
+// 작업 폴더의 프로젝트와 userData(localStorage)에 남기므로, 공유하면 앞 테스트의 상태가 다음 테스트의
+// 시작 상태가 되어 배율·스크롤을 재는 테스트가 실행 순서에 따라 흔들린다.
+let box = null;
+const apps = [];
+test.beforeEach(() => {
+  box = fs.mkdtempSync(path.join(os.tmpdir(), 'wc-swscale-'));
+  for (const name of ['workspace', 'storage', 'ud']) fs.mkdirSync(path.join(box, name));
+});
+test.afterEach(async () => {
+  for (const app of apps.splice(0)) await app.close().catch(() => {}); // 실패로 남은 앱이 폴더를 붙잡지 않게
+  if (box) fs.rmSync(box, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  box = null;
+});
+async function launchApp(...files) {
+  const app = await electron.launch({
+    args: [MAIN, `--user-data-dir=${path.join(box, 'ud')}`, ...files],
+    env: {
+      ...process.env,
+      WCOMPARE_WORKSPACE_DIR: path.join(box, 'workspace'),
+      WCOMPARE_STORAGE_DIR: path.join(box, 'storage'),
+      WCOMPARE_CONTROL_SOCKET: path.join(box, 'ipc.sock'),
+    },
+  });
+  apps.push(app);
+  return app;
+}
 const leftC = '.pdf-pane[data-side=left] .pdf-container';
 const rightC = '.pdf-pane[data-side=right] .pdf-container';
 
+// 두 파일은 화면은 같되 바이트가 다르다 — 내용이 같으면 앱이 둘을 한 문서로 볼 수 있다.
+// %%EOF 뒤의 주석은 렌더·텍스트·쪽 수에 영향을 주지 않는다.
 function writePair(tag) {
-  const a = path.join(os.tmpdir(), `wc-swscale-a-${tag}.pdf`);
-  const b = path.join(os.tmpdir(), `wc-swscale-b-${tag}.pdf`);
+  const a = path.join(box, `wc-swscale-a-${tag}.pdf`);
+  const b = path.join(box, `wc-swscale-b-${tag}.pdf`);
   fs.writeFileSync(a, makePdf(5, { height: 900 }));
-  fs.writeFileSync(b, makePdf(5, { height: 900 }));
+  fs.writeFileSync(b, Buffer.concat([makePdf(5, { height: 900 }), Buffer.from('\n% wc-pair-b\n', 'latin1')]));
   return { a, b };
 }
 
@@ -31,7 +56,7 @@ const pct = (win) => win.evaluate(() => {
 
 test('Switch: 사용자가 정한 줌 배율이 좌우 교체 후에도 유지된다', async () => {
   const { a, b } = writePair('keep' + Date.now());
-  const app = await electron.launch({ args: [MAIN, `--user-data-dir=${USER_DATA}`, a, b] });
+  const app = await launchApp(a, b);
   const win = await app.firstWindow();
   await win.waitForSelector(`${rightC} canvas`, { timeout: 20000 });
 
@@ -59,7 +84,7 @@ test('Switch: 사용자가 정한 줌 배율이 좌우 교체 후에도 유지�
 
 test('Switch (Sync OFF): 배율은 side가 아니라 문서를 따라 좌우로 맞바뀐다', async () => {
   const { a, b } = writePair('swoff' + Date.now());
-  const app = await electron.launch({ args: [MAIN, `--user-data-dir=${USER_DATA}`, a, b] });
+  const app = await launchApp(a, b);
   const win = await app.firstWindow();
   await win.waitForSelector(`${rightC} canvas`, { timeout: 20000 });
 
@@ -98,7 +123,7 @@ test('Switch (Sync OFF): 배율은 side가 아니라 문서를 따라 좌우로 
 
 test('Switch: Fit ON 상태에서는 교체 후에도 Fit이 유지된다', async () => {
   const { a, b } = writePair('fiton' + Date.now());
-  const app = await electron.launch({ args: [MAIN, `--user-data-dir=${USER_DATA}`, a, b] });
+  const app = await launchApp(a, b);
   const win = await app.firstWindow();
   await win.waitForSelector(`${rightC} canvas`, { timeout: 20000 });
   await expect(win.locator('#btn-fit')).toHaveText('Fit: ON'); // 최초 로드는 page-width(fit ON)
@@ -115,7 +140,7 @@ test('Switch: 확대 상태에서 교체해도 가로 위치가 왼쪽에 붙지
   // 배율만 문서를 따라가고 가로 위치는 안 따라가면, 확대해서 가운데를 보다가 교체하는 순간
   // 새 pane의 scrollLeft가 0이라 페이지 왼쪽 끝에 붙어 나타난다(사용자 신고).
   const { a, b } = writePair('hpos' + Date.now());
-  const app = await electron.launch({ args: [MAIN, `--user-data-dir=${USER_DATA}`, a, b] });
+  const app = await launchApp(a, b);
   const win = await app.firstWindow();
   await win.waitForSelector(`${rightC} canvas`, { timeout: 20000 });
 

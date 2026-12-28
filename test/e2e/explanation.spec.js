@@ -62,6 +62,8 @@ test('compare/explain and optional summary retain the document pair and paper-he
     closed = true;
     const again = await launch(s);
     try {
+      await expect(again.win.locator('#btn-layout-compare')).toHaveClass(/on/);
+      await again.win.click('#btn-layout-explain');
       await expect(again.win.frameLocator('.pdf-explanation iframe').locator('#reader h1')).toBeVisible({ timeout: 15000 });
       expect(await again.win.frameLocator('.pdf-explanation iframe').locator('body').evaluate(() => getComputedStyle(document.documentElement).getPropertyValue('--text-size'))).toBe(font);
       expect(s.calls()).toHaveLength(1);
@@ -138,7 +140,7 @@ test('opening PDFs, changing modes and restarting never start explanation genera
     app = session.app;
     await session.win.click('#btn-layout-explain');
     await expect(session.win.locator('.explanation-generate')).toBeEnabled();
-    await expect(session.win.locator('.explanation-status')).toHaveText('저장된 설명이 없습니다.');
+    await expect(session.win.locator('.explanation-status')).toHaveText('저장된 웹 설명이 없습니다.');
     expect(s.calls()).toHaveLength(0);
     await session.win.click('#btn-layout-compare');
     await session.win.click('#btn-layout-explain');
@@ -148,9 +150,10 @@ test('opening PDFs, changing modes and restarting never start explanation genera
     app = null;
     session = await launch(s, 'hang');
     app = session.app;
-    await expect(session.win.locator('#btn-layout-explain')).toHaveClass(/on/);
+    await expect(session.win.locator('#btn-layout-compare')).toHaveClass(/on/);
+    await session.win.click('#btn-layout-explain');
     await expect(session.win.locator('.explanation-generate')).toBeEnabled();
-    await expect(session.win.locator('.explanation-status')).toHaveText('저장된 설명이 없습니다.');
+    await expect(session.win.locator('.explanation-status')).toHaveText('저장된 웹 설명이 없습니다.');
     expect(s.calls()).toHaveLength(0);
   } finally {
     if (app) await app.close();
