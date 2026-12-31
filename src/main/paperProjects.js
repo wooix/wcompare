@@ -207,7 +207,7 @@ function importExisting(project, storageDir) {
       }
     }
   }
-  const id = explanation.identity(project.source);
+  const id = explanation.identity(project.source, undefined, 'web');
   if (!explanation.load(project.explanationDir, id)) {
     const cached = explanation.load(path.join(storageDir, 'explanations'), id);
     if (cached) {
@@ -390,7 +390,7 @@ function explanationSaved(project, result) {
   const folder = result.kind === 'interpretation' ? 'interpretation' : 'explanation';
   const destination = path.join(project.aiDir, folder, result.generation);
   fs.mkdirSync(destination, { recursive: true });
-  for (const name of ['paper.json', 'source-inventory.json', 'prompt.txt', 'source-outline.json']) {
+  for (const name of ['paper.json', 'interpretation.json', 'source-inventory.json', 'prompt.txt', 'source-outline.json']) {
     const source = path.join(path.dirname(result.site), name);
     if (isFile(source)) copyFile(source, path.join(destination, name));
   }

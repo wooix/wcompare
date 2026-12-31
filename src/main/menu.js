@@ -113,9 +113,9 @@ function build() {
     { role: 'editMenu' },
     { label: 'View', submenu: [
       { label: '원문', click: () => send('menu:layout-original') },
+      { label: '한눈에', click: () => send('menu:layout-learn') },
       { label: '대조 (원문 · 번역)', click: () => send('menu:layout-compare') },
-      { label: '웹 설명 (paper-helper)', click: () => send('menu:layout-explain') },
-      { label: '논문 해석', click: () => send('menu:layout-interpret') },
+      { label: '논문해석', click: () => send('menu:layout-interpret') },
       { label: '연속 보기', click: () => send('menu:scroll-continuous') },
       { label: '한 쪽 보기', click: () => send('menu:scroll-page') },
       { label: '요약 표시 / 숨기기', click: () => send('menu:toggle-summary') },

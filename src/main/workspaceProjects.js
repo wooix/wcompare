@@ -194,11 +194,13 @@ const ASSETS = [
   ['번역 요약', ['ai', 'translation-summary.json']],
   ['번역 정보', ['ai', 'translation.json']],
   ['문서 형식 정보', ['ai', 'document-format.json']],
-  ['해설 정보', ['ai', 'explanation.json']],
+  ['번역 본문', ['ai', 'translation-units.json']],
+  ['이전 웹 설명 정보', ['ai', 'explanation.json']],
   ['해석 정보', ['ai', 'interpretation.json']],
-  ['해설 자료', ['ai', 'explanation']],
+  ['이전 웹 설명 자료', ['ai', 'explanation']],
   ['해석 자료', ['ai', 'interpretation']],
-  ['해설', ['explanation']],
+  ['학습 자료', ['ai', 'learning']],
+  ['이전 웹 설명', ['explanation']],
   ['해석', ['interpretation']],
 ];
 

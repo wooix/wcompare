@@ -74,7 +74,7 @@ test('compare orientation toggles side-by-side and stacked per project', async (
     await expect(win.locator('.pdf-pane.loaded')).toHaveCount(2);
   };
   const on = id => win.evaluate(id => document.getElementById(id).classList.contains('on'), id);
-  // 대조·웹 설명은 다시 누르면 원문으로 돌아가므로 꺼져 있을 때만 누른다. 원문은 항상 누른다.
+  // 대조·논문해석은 다시 누르면 원문으로 돌아가므로 꺼져 있을 때만 누른다. 원문은 항상 누른다.
   const choose = async id => {
     if (id === 'btn-layout-original' || !await on(id)) await win.click('#' + id);
     await expect(win.locator('#' + id)).toHaveClass(/\bon\b/);
@@ -185,7 +185,7 @@ test('compare orientation toggles side-by-side and stacked per project', async (
     // 다른 보기는 상하 설정의 영향을 받지 않는다.
     await choose('btn-layout-original');
     await expectSinglePane(sideHeight);
-    await choose('btn-layout-explain');
+    await choose('btn-layout-interpret');
     await expect(win.locator('.pdf-explanation')).toBeVisible();
     await expectSinglePane(sideHeight);
     await choose('btn-layout-compare');

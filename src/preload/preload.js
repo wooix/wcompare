@@ -35,12 +35,25 @@ contextBridge.exposeInMainWorld('wcompare', {
   summarize: (payload) => ipcRenderer.invoke('pdf:summarize', payload),
   cancelSummarize: () => ipcRenderer.invoke('pdf:summarize:cancel'),
   explanation: {
-    load: (path, kind = 'web') => ipcRenderer.invoke('explanation:load', path, kind),
+    // kind 'web'은 예전에 저장한 웹 설명을 읽을 때만 쓴다. 새로 만드는 자료는 논문 해석뿐이다.
+    load: (path, kind = 'interpretation') => ipcRenderer.invoke('explanation:load', path, kind),
+    hasLegacy: path => ipcRenderer.invoke('explanation:has-legacy', path),
     promptDefaults: () => ipcRenderer.invoke('explanation:prompt-defaults'),
     generate: payload => ipcRenderer.invoke('explanation:generate', payload),
     cancel: () => ipcRenderer.invoke('explanation:cancel'),
+    // 보고 있는 자료를 기본 웹 브라우저로 연다. 열 파일과 주소는 main이 정한다.
+    openBrowser: (path, kind, savedAt) => ipcRenderer.invoke('explanation:open-browser', path, kind, savedAt),
     onProgress: cb => ipcRenderer.on('explanation:progress', (_event, progress) => cb(progress)),
     onShowSource: cb => ipcRenderer.on('explanation:show-source', (_event, source) => cb(source)),
+  },
+  // 한눈에. path는 readBytes가 돌려준 PDF 경로다 — 자료의 위치와 종류는 main이 정한다.
+  learning: {
+    load: path => ipcRenderer.invoke('learning:load', path),
+    saveState: (path, state) => ipcRenderer.invoke('learning:save-state', path, state),
+    // 동기 호출. pagehide에서만 쓴다.
+    flushState: (path, state) => {
+      try { return ipcRenderer.sendSync('learning:flush-state', path, state); } catch { return false; }
+    },
   },
   paperNotes: {
     load: key => ipcRenderer.invoke('paper-notes:load', key),
@@ -157,6 +170,10 @@ contextBridge.exposeInMainWorld('wcompare', {
     // 그 프로젝트 정보에 지금 표시된 경로(filePath) 하나를 Finder에서 선택해 보여 준다. 다른 경로는 main이 거절한다.
     revealFile: (rel, filePath) => ipcRenderer.invoke('workspace:reveal-file', rel, filePath),
     importPdfs: (rel) => ipcRenderer.invoke('workspace:import', rel),
+    // 끌어다 놓은 File들을 그 폴더의 프로젝트로 등록한다. 경로 문자열은 받지 않는다. → { rel, added, reused, failed }
+    registerDropped: (rel, files) => ipcRenderer.invoke('workspace:register-dropped', rel, Array.from(files, (file) => {
+      try { return webUtils.getPathForFile(file); } catch { return ''; }
+    })),
     open: (rel) => ipcRenderer.invoke('workspace:open', rel),
     reveal: (rel) => ipcRenderer.invoke('workspace:reveal', rel),
     // options: { canPaste, count }. → 'open'|'rename'|'cut'|'copy'|'paste'|'duplicate'|'moveTo'|'mkdir'|'import'
@@ -215,7 +232,7 @@ contextBridge.exposeInMainWorld('wcompare', {
       'menu:project-export-archive', 'menu:project-import-archive', 'menu:project-send-archive',
       'menu:next-diff', 'menu:prev-diff', 'menu:toggle-ws', 'menu:toggle-vim', 'menu:toggle-theme',
       'menu:toggle-night', 'menu:toggle-dict', 'menu:settings',
-      'menu:layout-original', 'menu:scroll-continuous', 'menu:scroll-page', 'menu:layout-compare', 'menu:layout-explain', 'menu:layout-interpret', 'menu:toggle-summary',
+      'menu:layout-original', 'menu:scroll-continuous', 'menu:scroll-page', 'menu:layout-compare', 'menu:layout-interpret', 'menu:layout-learn', 'menu:toggle-summary',
     ];
     channels.forEach((ch) => ipcRenderer.on(ch, () => cb(ch)));
   },

@@ -1,11 +1,13 @@
 :root {
   color-scheme: light;
   --desk:#e9edf4; --page:#fff; --ink:#212e46; --sub:#52617a;
-  --rule:#cbd3e0; --blue:#284d85; --note:#eef2fa; --bar:#202d4c;
+  --rule:#cbd3e0; --blue:#284d85; --note:#eef2fa; --bar:#202d4c; --bar-height:46px;
+  --thesis:#d8e6ff; --thesis-line:#1b4a9c; --recap:#d6f1dc; --recap-line:#17602e; --comment:#ffedbf; --comment-line:#7d4a00;
   --sans:'Noto Sans KR',sans-serif; --serif:'Noto Serif KR',serif; --text-size:18px;
   font:14px/1.6 var(--sans); background:var(--desk); color:var(--ink);
 }
-:root.dark {color-scheme:dark; --desk:#141c2a; --page:#202a3c; --ink:#e8edf8; --sub:#aebbd1; --rule:#42506b; --blue:#a8c9ff; --note:#293650; --bar:#172136}
+:root.dark {color-scheme:dark; --desk:#141c2a; --page:#202a3c; --ink:#e8edf8; --sub:#aebbd1; --rule:#42506b; --blue:#a8c9ff; --note:#293650; --bar:#172136;
+  --thesis:#1d3c74; --thesis-line:#a5c8ff; --recap:#1a4a31; --recap-line:#93e3b0; --comment:#57410c; --comment-line:#ffd680}
 * {box-sizing:border-box}
 body {margin:0}
 [hidden] {display:none!important}
@@ -42,25 +44,56 @@ a {color:var(--blue);text-underline-offset:3px}
 #reader section {min-width:0}
 .chapter-subtitle,.byline,.note-label,.original summary,.original footer,#reader figcaption {font-family:var(--sans)}
 #reader .ltx_p {margin:1em 0 .4em}
-.manuscript-note,.section-recap,.ai-block {margin:1em 0 1.3em;padding:10px 14px;border-left:3px solid var(--blue);background:var(--note);font:400 .9em/1.85 var(--sans)}
-.note-label,.recap-label {display:block;color:var(--blue);font:650 .78em/1.6 var(--sans);letter-spacing:.035em;margin-bottom:4px}
+/* 절의 논지(파랑) · 절의 정리(초록) · 문단 해설(노랑) */
+.manuscript-note,.section-recap,.ai-block {--tint:var(--comment);--line:var(--comment-line);margin:1em 0 1.3em;padding:10px 14px;border-left:4px solid var(--line);background:var(--tint);color:var(--ink);font:400 .9em/1.85 var(--sans)}
+.thesis-note {--tint:var(--thesis);--line:var(--thesis-line)}
+.recap-note,.section-recap {--tint:var(--recap);--line:var(--recap-line)}
+.note-label,.recap-label {display:block;color:var(--line);font:650 .78em/1.6 var(--sans);letter-spacing:.035em;margin-bottom:4px}
 .manuscript-note p,.manuscript-note ul,.section-recap p {margin:.35em 0}
 .original {font:.8em/1.75 var(--sans);color:var(--sub);margin:.35rem 0 .85rem}
 .original summary {width:fit-content;max-width:100%;color:var(--blue)}
 .original .original-inline {border-left:1px solid var(--rule);padding:4px 12px;margin:.5em 0;overflow:auto;font:1.1em/1.65 Georgia,serif}
 .original p {margin:.25em 0} .original footer {font-size:.88em}
 #reader figure {margin:1rem 0} img {max-width:100%;height:auto}
-figure img {cursor:zoom-in} figcaption {font-size:.85em;color:var(--sub)}
+figure img {cursor:zoom-in} figcaption:empty {display:none} figcaption {font-size:.85em;color:var(--sub)}
 .table-scroll, pre,.original-inline {max-width:100%;overflow:auto}
 table {border-collapse:collapse;font-size:.88em} th,td {padding:.4em .6em;border:1px solid var(--rule)} th {background:var(--note)}
 math {font-family:'STIX Two Math',math} math[display=block] {max-width:100%;overflow:auto}
+/* 줄보다 긴 문장 속 수식만 그 안에서 스크롤한다. 나머지는 기준선을 지키도록 overflow를 주지 않는다. */
+#reader .paper-math:not(.paper-math-display) {display:inline-block;max-width:100%}
+#reader .paper-math.math-scroll:not(.paper-math-display) {overflow:auto;vertical-align:middle;padding-block:.3em}
 dialog {width:min(34rem,94vw);max-height:80vh;overflow:auto;border:1px solid var(--rule);border-radius:6px;background:var(--page);color:var(--ink);padding:0 16px 16px}
 dialog::backdrop {background:#17213666}
 dialog>header {display:flex;gap:12px;align-items:center;justify-content:space-between;position:sticky;top:0;z-index:1;background:var(--page);border-bottom:1px solid var(--rule);padding:12px 0}
 dialog h2 {font-size:17px;margin:0} dialog small {color:var(--sub)}
-#toc a {display:block;padding:7px 8px;padding-left:calc(8px + var(--depth)*12px);text-decoration:none;line-height:1.55}
-#toc a[aria-current] {background:var(--note);font-weight:650;border-left:2px solid var(--blue)}
-#toc, .actions {padding-top:10px}.actions {display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:7px}
+/* 접고 펴는 측면 목차. 넓으면 본문 옆에 고정하고, 좁으면 본문 위로 여는 서랍이 된다. */
+.sidebar {position:fixed;z-index:3;top:var(--bar-height);bottom:0;left:0;width:min(272px,88vw);display:flex;flex-direction:column;padding:12px 12px 10px;background:var(--desk);border-right:1px solid var(--rule);visibility:hidden;transform:translateX(-102%)}
+body.toc-open .sidebar {visibility:visible;transform:none;box-shadow:4px 0 22px #1721364d}
+#toc-scrim {position:fixed;z-index:2;inset:0;background:#17213666}
+.tree-controls {display:flex;align-items:center;gap:4px;padding:0 2px 8px;border-bottom:1px solid var(--rule);font-size:11px}
+.tree-controls>span {margin-right:auto;font-size:12px;font-weight:650;white-space:nowrap}
+.tree-controls button {padding:2px 6px;font-size:11px;white-space:nowrap}
+#toc {flex:1;min-height:0;overflow:auto;padding:8px 0;scrollbar-width:thin}
+.toc-tree,.toc-tree ul {list-style:none;margin:0;padding:0}
+.toc-tree ul {margin-left:10px;padding-left:6px;border-left:1px solid var(--rule)}
+.toc-tree summary {display:flex;align-items:baseline;list-style:none}
+.toc-tree summary::-webkit-details-marker {display:none}
+.toc-tree summary::before {content:'›';flex:none;width:14px;text-align:center;color:var(--sub);transition:transform .12s}
+.toc-tree details[open]>summary::before {transform:rotate(90deg)}
+.tree-leaf {padding-left:14px}
+.tree-link {display:flex;flex:1;align-items:baseline;gap:5px;min-width:0;padding:5px 7px;border-left:3px solid transparent;border-radius:3px;color:var(--ink);font-size:12px;line-height:1.6;text-decoration:none;overflow-wrap:anywhere}
+.tree-link:hover {background:var(--note);color:var(--blue)}
+.tree-chapter {font-size:13px;font-weight:600}
+.tree-number {flex:none;min-width:18px;color:var(--sub);font-size:11px;font-variant-numeric:tabular-nums} .tree-number:empty {display:none}
+.tree-link.current-chapter {color:var(--blue)}
+.tree-link.active {background:var(--thesis);border-left-color:var(--thesis-line);color:var(--ink);font-weight:650}
+.sidebar-bottom {padding-top:8px;border-top:1px solid var(--rule);color:var(--sub);font-size:11px}
+.progress-track {height:4px;margin-top:5px;border-radius:2px;background:var(--rule);overflow:hidden} #book-progress {height:100%;width:0;background:var(--blue)}
+@media (min-width:1180px) {
+  body:not(.toc-hidden) .sidebar {visibility:visible;transform:none}
+  body:not(.toc-hidden) #reader {margin-left:272px}
+}
+.actions {padding-top:10px}.actions {display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:7px}
 [aria-pressed=true] {color:var(--blue);background:var(--note)}
 #panel-content input {width:100%;padding:8px;font:inherit}
 .term-row,.highlight-card {padding:12px 0;border-bottom:1px solid var(--rule)}
@@ -68,7 +101,7 @@ dialog h2 {font-size:17px;margin:0} dialog small {color:var(--sub)}
 .term-tabs,.alphabet-filter,.highlight-card-actions {display:flex;flex-wrap:wrap;gap:4px;margin:8px 0}
 .selection-tools,#toast {position:fixed;z-index:8;background:var(--bar);color:white;border-radius:4px;padding:4px}
 .selection-tools button {background:transparent;color:white;border:0}
-::highlight(paper-saved),.user-highlight {background:#efcf78;color:#202d4c}
+::highlight(paper-saved),.user-highlight {background:#f2a93b;color:#16203a}
 .highlight-arrival {outline:2px solid #b99029}
 #toast {bottom:12px;left:50%;transform:translateX(-50%);font-size:12px} #toast:empty {display:none}
 @media (max-width:580px) {
@@ -80,7 +113,13 @@ dialog h2 {font-size:17px;margin:0} dialog small {color:var(--sub)}
   .font-controls {margin-inline-start:auto;gap:3px}
   .font-controls button {min-width:25px}
 }
-@media print {.folio-bar,dialog,.selection-tools,#toast {display:none} #reader {border:0;margin:0;padding:0;box-shadow:none} :root {background:white}}
+@media print {
+  .folio-bar,.sidebar,#toc-scrim,dialog,.selection-tools,#toast {display:none}
+  #reader,body:not(.toc-hidden) #reader {border:0;margin:0;padding:0;box-shadow:none}
+  :root,:root.dark {color-scheme:light;background:white;--page:#fff;--ink:#212e46;--sub:#52617a;--rule:#cbd3e0;--blue:#284d85;--note:#eef2fa;
+    --thesis:#d8e6ff;--thesis-line:#1b4a9c;--recap:#d6f1dc;--recap-line:#17602e;--comment:#ffedbf;--comment-line:#7d4a00}
+  .manuscript-note,.section-recap,.ai-block {-webkit-print-color-adjust:exact;print-color-adjust:exact}
+}
 .ai-block p {margin:.35em 0}
 .find-label {display:block;font-weight:600;margin:14px 0 4px}
 #find-text {width:100%;font:inherit;padding:7px;border:1px solid var(--rule);background:var(--page);color:var(--ink)}

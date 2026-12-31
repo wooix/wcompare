@@ -14,7 +14,7 @@ const MAX_URL = 2048;
 const MAX_ZOOM = 64;
 const MAX_PAGE = 1000000;
 const VIEW_ENUMS = {
-  layout: ['original', 'compare', 'explain', 'interpret'],
+  layout: ['original', 'learn', 'compare', 'interpret'],
   orientation: ['horizontal', 'vertical'], // 대조의 좌우/상하 배치. 없으면 좌우
 
   scroll: ['continuous', 'page'],
@@ -39,6 +39,7 @@ function cleanVideoUrl(value) {
 function optionalView(view) {
   const out = {};
   if (!view || typeof view !== 'object') return out;
+  if (view.layout === 'explain') view = { ...view, layout: 'interpret' }; // 예전 웹 설명 보기
   for (const [key, values] of Object.entries(VIEW_ENUMS)) if (values.includes(view[key])) out[key] = view[key];
   for (const key of VIEW_BOOLEANS) if (typeof view[key] === 'boolean') out[key] = view[key];
   if (typeof view.zoom === 'number' && Number.isFinite(view.zoom) && view.zoom > 0 && view.zoom <= MAX_ZOOM) out.zoom = view.zoom;

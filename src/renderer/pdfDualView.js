@@ -1,6 +1,6 @@
 // src/renderer/pdfDualView.js — 두 PDFViewer를 좌/우 배치 + 비율 스크롤/줌/페이지/토글 동기.
 import { createPdfViewer } from './pdfViewer.js';
-import { syncTargetTop, syncTargetLeft } from './syncScroll.js';
+import { syncTargetTop, syncTargetLeft, pagePointTop } from './syncScroll.js';
 import { createMarkerLayer } from './pdfMarkers.js';
 import { createRecentProjects } from './recentProjects.js';
 import { createCurrentOutline } from './currentOutline.js';
@@ -1032,6 +1032,64 @@ export function createDualView(hostEl) {
     return true;
   }
 
+  // ===== 학습 패널의 근거 보기 =====
+  // 근거로 옮기기 직전의 자리를 쪽 안의 비율로 기억한다 — 그사이 배율이나 pane 폭이 바뀌어도 같은 곳으로 돌아간다.
+  function capturePosition(side) {
+    if (!isVisible(side)) return null;
+    const viewer = viewers[side];
+    const page = viewer.currentPage();
+    const div = viewer.pageDivOf(page);
+    return { page, offset: div?.offsetHeight ? (viewer.el.scrollTop - div.offsetTop) / div.offsetHeight : 0, anchor: readAnchor(side) };
+  }
+  // 한쪽만 옮긴다. 옮기는 동안의 스크롤·쪽 이벤트가 반대편을 끌고 가지 않게 막는다.
+  function moveAlone(side, page, settle) {
+    const viewer = viewers[side];
+    cancelPendingSync();
+    syncing = true;
+    holdPageSync = true;
+    try {
+      viewer.scrollToPage(page);
+      const div = viewer.pageDivOf(page);
+      if (div) settle(viewer.el, div);
+    } finally { holdPageSync = false; }
+    requestAnimationFrame(() => { syncing = false; emit(); });
+  }
+  function restorePosition(side, position) {
+    evidenceRun += 1; // 아직 자리를 찾던 근거 이동이 뒤늦게 끼어들지 않게
+    evidencePulse?.remove();
+    if (!isVisible(side) || !position) return false;
+    moveAlone(side, clampPage(side, position.page), (el, div) => {
+      el.scrollTop = div.offsetTop + position.offset * div.offsetHeight;
+      applyAnchor(side, position.anchor);
+    });
+    return true;
+  }
+  let evidenceRun = 0;
+  let evidencePulse = null; // 지금 근거의 표시 하나. 다른 근거를 열거나 돌아가면 지운다
+  // 근거 쪽을 연다. caption('Figure 5' 등)을 찾으면 그 자리까지 옮긴다. 옮기지 못했으면 null.
+  async function showEvidence(side, page, caption) {
+    const run = ++evidenceRun;
+    evidencePulse?.remove();
+    const viewer = viewers[side];
+    if (!isVisible(side) || page < 1 || page > viewer.pageCount()) return null;
+    const doc = viewer.getDoc();
+    const at = caption ? await viewer.locateCaption(page, caption).catch(() => null) : null;
+    if (run !== evidenceRun || !isVisible(side) || viewer.getDoc() !== doc) return null;
+    moveAlone(side, page, (el, div) => {
+      if (!at) return;
+      // 그림은 캡션 위에 있으므로 캡션을 화면 아래쪽에, 표는 가운데에 둔다.
+      const rest = caption.startsWith('Figure') ? 0.82 : 0.5;
+      el.scrollTop = pagePointTop(div, el.clientHeight, at.y, rest);
+      const pulse = evidencePulse = document.createElement('div');
+      pulse.className = 'wc-pulse';
+      pulse.style.left = `${at.x * 100}%`;
+      pulse.style.top = `${at.y * 100}%`;
+      div.appendChild(pulse);
+      setTimeout(() => pulse.remove(), 1600);
+    });
+    return { located: !!at };
+  }
+
   // ===== 목차 (TOC) =====
   // 목차는 하나뿐이고 언제나 TOC_SIDE 문서의 것이다. 항목을 누르면 그 문서로 이동하므로
   // renderOutlineItems에도 같은 side를 넘긴다 — 여기서 side가 갈리면 "왼쪽 목차를 눌렀는데
@@ -1266,6 +1324,9 @@ export function createDualView(hostEl) {
     },
     onMarkersChanged: (cb) => markersChangedCbs.push(cb),
     jumpMirror,
+    capturePosition,
+    restorePosition,
+    showEvidence,
     setOutline,
     setOutlinePage,
     isOutline: () => outlineOpen,

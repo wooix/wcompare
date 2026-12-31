@@ -4,16 +4,17 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { promisify } = require('node:util');
 const { spawn, execFile } = require('node:child_process');
-const { isDeepStrictEqual } = require('node:util');
 const { buildCodexArgs } = require('./codexEngine');
 const { resolveEngineBin } = require('./paperSummary');
 const { envWithPath } = require('./transpaper');
 const { buildPrompt, validateKind } = require('./explanationPrompts');
+const { assemble, verifyBody } = require('./interpretationDraft');
+const translationUnits = require('./translationUnits');
 
 const TEMPLATE = path.join(__dirname, '..', '..', 'resources', 'paper-helper');
 const MANUSCRIPT_BUILD = path.join(TEMPLATE, '..', 'manuscript', 'build.py');
 const READING_TOOLS_HASH = require('../../resources/paper-helper/template-lock.json').files['assets/site/reading-tools.js'];
-const MANUSCRIPT_LAYOUT = 'manuscript-v4';
+const MANUSCRIPT_LAYOUT = 'manuscript-v6'; // 올리면 저장된 해석이 모델 호출 없이 새 화면으로 다시 만들어진다
 const ROOT = path.resolve(__dirname, '../..');
 const KATEX = [path.join(ROOT, 'dist/renderer/katex.min.js'), path.join(ROOT, 'node_modules/katex/dist/katex.min.js')].find(file => fs.existsSync(file));
 const pendingUpgrades = new Map();
@@ -127,9 +128,15 @@ async function upgradeReader(dir, id, previous, inputs, env) {
   } finally { if (!published) fs.rmSync(site, { recursive:true, force:true }); }
 }
 
-function generate(input, { dir, template = TEMPLATE, kind = 'web', id = identity(input, template, kind), env = process.env,
-  sourcePages = [], sourceOutline = [], instructions, translateSettings = {}, onProgress = () => {}, timeoutMs = 45 * 60 * 1000 } = {}) {
-  validateKind(kind);
+// translation: { path, hash, units } — 완성된 번역 PDF와 translationUnits가 거기서 뽑은 본문.
+// 모델은 해설만 쓰고, 본문은 interpretationDraft가 이 단위에서 그대로 가져온다.
+function generate(input, { dir, template = TEMPLATE, translation, id = identity(input, template, 'interpretation'), env = process.env,
+  sourcePages = [], sourceOutline = [], instructions, translateSettings = {}, onProgress = () => {}, timeoutMs = 45 * 60 * 1000,
+  renderImages = translationUnits.renderImages } = {}) {
+  const kind = 'interpretation';
+  if (id.kind !== kind) throw new Error('웹 설명은 더 이상 만들지 않습니다. 논문 해석을 사용하세요.');
+  if (!translation?.units?.length) throw new Error('논문 해석에는 완성된 한국어 번역본이 필요합니다.');
+  const rendering = new AbortController();
   let child = null;
   let stopped = '';
   let killTimer;
@@ -138,6 +145,7 @@ function generate(input, { dir, template = TEMPLATE, kind = 'web', id = identity
   function stop(message) {
     if (stopped) return;
     stopped = message;
+    rendering.abort();
     if (!child?.pid) return;
     const pid = child.pid;
     try { process.kill(-pid, 'SIGTERM'); } catch {}
@@ -172,6 +180,7 @@ function generate(input, { dir, template = TEMPLATE, kind = 'web', id = identity
   const promise = (async () => {
     fs.mkdirSync(dir, { recursive: true });
     const work = fs.mkdtempSync(path.join(dir, '.work-'));
+    const cleanup = [work];
     deadline = setTimeout(() => stop('설명 생성 시간이 초과되었습니다. 다시 시도해 주세요.'), timeoutMs);
     try {
       const bin = resolveEngineBin('codex', env);
@@ -194,48 +203,61 @@ function generate(input, { dir, template = TEMPLATE, kind = 'web', id = identity
       if (hash(fs.readFileSync(path.join(work, 'source.pdf'))) !== id.sourceHash) {
         throw new Error('PDF 내용이 바뀌었습니다. 파일을 다시 열어 주세요.');
       }
-      fs.cpSync(template, path.join(work, 'paper-helper'), { recursive: true });
+      // 모델이 쓸 수 있는 폴더 밖에서 조립한다. 본문·그림·빌더 입력은 앱이 만든 것만 쓴다.
+      const assembly = fs.mkdtempSync(path.join(dir, '.work-'));
+      cleanup.push(assembly);
+      const trustedTranslation = path.join(assembly, 'translation.pdf');
+      fs.copyFileSync(translation.path, trustedTranslation);
+      if (hash(fs.readFileSync(trustedTranslation)) !== translation.hash) {
+        throw new Error('번역본이 바뀌었습니다. 논문 해석을 다시 생성해 주세요.');
+      }
+      fs.copyFileSync(trustedTranslation, path.join(work, 'translation.pdf')); // 모델이 읽을 사본
+      const { units } = translation;
+      fs.writeFileSync(path.join(work, 'translation-units.json'), JSON.stringify(units.map(unit => ({
+        id: unit.id, page: unit.page, kind: unit.kind, text: unit.text, source: unit.source?.text || '',
+      })), null, 1));
       const previous = load(dir, id);
-      if (previous) fs.copyFileSync(path.join(previous.site, '..', 'paper.json'), path.join(work, 'previous-paper.json'));
-      const prompt = buildPrompt(id, kind, instructions);
+      const earlier = previous && path.join(previous.site, '..', 'interpretation.json');
+      if (earlier && fs.existsSync(earlier)) fs.copyFileSync(earlier, path.join(work, 'previous-interpretation.json'));
+      const prompt = buildPrompt(instructions);
       fs.writeFileSync(path.join(work, 'prompt.txt'), prompt);
-      onProgress({ stage: 'generate', message: '논문 전체를 읽고 설명을 작성하는 중…' });
+      onProgress({ stage: 'generate', message: '번역본과 원문을 읽고 해설을 작성하는 중…' });
       await run(bin, args, work, prompt);
-      const paperFile = path.join(work, 'paper.json');
-      let site = path.join(work, 'site');
+      const draftFile = path.join(work, 'interpretation.json');
+      const paperFile = path.join(assembly, 'paper.json');
+      let site = path.join(assembly, 'site');
+      let draft, paper, added;
       for (let attempt = 0; ; attempt++) {
         checkStopped();
         try {
-          const paper = JSON.parse(fs.readFileSync(paperFile, 'utf8'));
-          const inventory = JSON.parse(fs.readFileSync(path.join(work, 'source-inventory.json'), 'utf8'));
-          if (!isDeepStrictEqual(inventory, paper.sourceInventory)) {
-            throw new Error('번역 전에 기록한 source-inventory.json과 paper.json의 sourceInventory가 다릅니다.');
-          }
-          paper.paper.id = `${kind === 'web' ? 'paper' : 'interpretation'}-${id.sourceHash.slice(0, 24)}`;
-          paper.paper.version = '1';
-          paper.paper.sourceUrl = `paper://${id.key}/source.pdf`;
-          paper.paper.pdfUrl = paper.paper.sourceUrl;
+          if (!fs.existsSync(draftFile) || !fs.lstatSync(draftFile).isFile()) throw new Error('interpretation.json이 없습니다.');
+          draft = JSON.parse(fs.readFileSync(draftFile, 'utf8'));
+          const assembled = assemble(draft, units, { key: id.key, sourceHash: id.sourceHash, title: path.basename(input).replace(/\.pdf$/i, '') });
+          ({ paper, added } = assembled);
           fs.writeFileSync(paperFile, JSON.stringify(paper, null, 2));
-          onProgress({ stage: 'build', message: '설명 HTML을 만들고 원문 대응·화면 구성을 검사하는 중…' });
-          await run(python, [path.join(template, 'scripts/build_site.py'), '--input', paperFile, '--output', site, '--node', node], work);
-          await run(python, [path.join(template, 'scripts/verify_output.py'), '--site', site], work);
+          onProgress({ stage: 'build', message: '번역본의 본문과 해설을 합치고 검사하는 중…' });
+          fs.rmSync(path.join(assembly, 'media'), { recursive: true, force: true });
+          await renderImages(trustedTranslation,assembled.images, path.join(assembly, 'media'), rendering.signal);
+          checkStopped();
+          await run(python, [path.join(template, 'scripts/build_site.py'), '--input', paperFile, '--output', site, '--node', node], assembly);
+          await run(python, [path.join(template, 'scripts/verify_output.py'), '--site', site], assembly);
           break;
         } catch (error) {
           checkStopped();
           if (attempt >= 2) throw error;
           onProgress({ stage: 'repair', message: '검사에서 찾은 문제를 수정하는 중…' });
-          await run(bin, args, work, `paper.json 검사 실패를 고치세요. 원문 전체와 기존 source-inventory.json을 보존하세요. UI 자산과 빌더를 수정하지 마세요.\n${error.message}`);
+          await run(bin, args, work, `interpretation.json 검사 실패를 고치세요. prompt.txt의 형식을 지키고 본문은 translation-units.json의 unit ID로만 넣으세요. 다른 파일은 고치지 마세요.\n${error.message}`);
         }
       }
       const inputs = readerInputs(dir, id);
-      if (kind === 'interpretation' || KATEX || inputs.supplement) {
-        const prepared = path.join(work, 'reader');
-        fs.mkdirSync(prepared);
-        await run(python, readerArgs(site, prepared, kind, inputs), work);
-        site = prepared;
-      }
+      const prepared = path.join(assembly, 'reader');
+      fs.mkdirSync(prepared);
+      await run(python, readerArgs(site, prepared, kind, inputs), assembly);
+      site = prepared;
+      verifyBody(paper, units, chapter => fs.readFileSync(path.join(site, 'chapters', `${chapter}.html`), 'utf8'));
       checkStopped();
       if (identity(input, template).sourceHash !== id.sourceHash) throw new Error('생성 중 PDF 내용이 바뀌었습니다. 다시 생성해 주세요.');
+      if (!fs.existsSync(translation.path) || hash(fs.readFileSync(translation.path)) !== translation.hash) throw new Error('생성 중 번역본이 바뀌었습니다. 논문 해석을 다시 생성해 주세요.');
       const report = JSON.parse(fs.readFileSync(path.join(site, 'build-report.json'), 'utf8'));
       if (!report.sourceUnits || report.sourceUnits !== report.translatedUnits || report.missing.length) {
         throw new Error('원문 대응 검사를 통과하지 못했습니다.');
@@ -247,10 +269,12 @@ function generate(input, { dir, template = TEMPLATE, kind = 'web', id = identity
       fs.mkdirSync(destination);
       fs.renameSync(site, path.join(destination, 'site'));
       fs.copyFileSync(paperFile, path.join(destination, 'paper.json'));
-      fs.copyFileSync(path.join(work, 'source-inventory.json'), path.join(destination, 'source-inventory.json'));
+      fs.writeFileSync(path.join(destination, 'source-inventory.json'), JSON.stringify(paper.sourceInventory));
+      fs.writeFileSync(path.join(destination, 'interpretation.json'), JSON.stringify(draft));
       fs.copyFileSync(path.join(work, 'prompt.txt'), path.join(destination, 'prompt.txt'));
       fs.copyFileSync(path.join(work, 'source-outline.json'), path.join(destination, 'source-outline.json'));
-      const meta = { ...id, kind, mathDigest: inputs.math?.digest, supplementDigest: inputs.supplement?.digest, ...(kind === 'interpretation' ? { layout: MANUSCRIPT_LAYOUT } : {}), generation, savedAt: new Date().toISOString(), report,
+      const meta = { ...id, kind, translationHash: translation.hash, placedByApp: added.length,
+        mathDigest: inputs.math?.digest, supplementDigest: inputs.supplement?.digest, layout: MANUSCRIPT_LAYOUT, generation, savedAt: new Date().toISOString(), report,
         files: fileHashes(path.join(destination, 'site')) };
       const pending = path.join(root, `${generation}.tmp`);
       fs.writeFileSync(pending, JSON.stringify(meta));
@@ -259,7 +283,7 @@ function generate(input, { dir, template = TEMPLATE, kind = 'web', id = identity
     } finally {
       clearTimeout(deadline);
       clearTimeout(killTimer);
-      fs.rmSync(work, { recursive: true, force: true });
+      for (const folder of cleanup) fs.rmSync(folder, { recursive: true, force: true });
     }
   })();
   return { promise, cancel };

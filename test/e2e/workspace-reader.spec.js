@@ -45,10 +45,11 @@ test('작업 폴더 PDF는 원문으로 열리고 페이지 메모로 이동하�
     await win.getByText('실험 논문.pdf', { exact: true }).first().click();
     await expect(win.locator(left + ' canvas').first()).toBeVisible();
     await expect(win.locator(right)).toBeHidden();
-    for (const layout of ['compare', 'explain', 'interpret']) {
+    // 대조는 번역본이 없으면 번역을 시작하므로 여기서 누르지 않는다(pdf-translate.spec.js가 확인한다).
+    for (const layout of ['learn', 'interpret']) {
       const button = win.locator('#btn-layout-' + layout);
       await button.click();
-      await expect(win.locator(layout === 'compare' ? right : '.pdf-explanation')).toBeVisible();
+      await expect(win.locator(layout === 'learn' ? '.learning-panel' : '.pdf-explanation')).toBeVisible();
       await button.click();
       await expect(win.locator('#pdfview')).toHaveClass(/layout-original/);
       await expect(win.locator(right)).toBeHidden();

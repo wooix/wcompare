@@ -39,7 +39,7 @@ function copySaved(source, destination) {
     fs.mkdirSync(destination, { recursive: true });
     for (const name of fs.readdirSync(source)) {
       // Builds are published atomically. Do not back up their temporary workspaces.
-      if (name.startsWith('.work-') || name.startsWith('.links-') || name.endsWith('.tmp')) continue;
+      if (name.startsWith('.work-') || name.startsWith('.links-') || name.startsWith('.units-') || name.endsWith('.tmp')) continue;
       copySaved(path.join(source, name), path.join(destination, name));
     }
   } else if (stat.isFile()) {

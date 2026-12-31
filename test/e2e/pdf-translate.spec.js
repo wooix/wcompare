@@ -106,6 +106,93 @@ test('번역 중이라는 표시가 비어 있는 쪽 창에 뜬다', async () =
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
+test('원문만 열고 대조를 누르면 번역부터 하고, 다시 열면 저장된 번역본을 쓴다', async () => {
+  const { dir, src, env } = setup('compare');
+  const profile = path.join(dir, 'profile');
+  const log = path.join(dir, 'runs');
+  fs.mkdirSync(profile);
+  fs.writeFileSync(path.join(profile, 'settings.json'), JSON.stringify({ translate: { engine: 'agy' }, workspaceDir: path.join(dir, 'storage') }));
+  // 실행 횟수를 세는 껍데기
+  const counted = path.join(dir, 'counted');
+  fs.writeFileSync(counted, `#!/bin/sh\necho run >> "${log}"\nexec "${env.WCOMPARE_TRANSPAPER}" "$@"\n`, { mode: 0o755 });
+  const runs = () => fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n').length : 0;
+  const launch = () => electron.launch({ args: [MAIN, `--user-data-dir=${profile}`, src], env: { ...env, WCOMPARE_TRANSPAPER: counted } });
+  let app = await launch();
+  try {
+    let win = await app.firstWindow();
+    await win.waitForSelector(`${leftC} canvas`, { timeout: 20000 });
+    await win.waitForTimeout(500);
+    expect(runs()).toBe(0); // 여는 것만으로는 번역하지 않는다
+    await win.click('#btn-layout-compare');
+    await win.waitForSelector(`${rightC} canvas`, { timeout: 20000 });
+    await expect(win.locator('#btn-layout-compare')).toHaveClass(/\bon\b/);
+    expect(runs()).toBe(1);
+    await app.close();
+    // 엔진을 바꾸어도 저장된 번역본을 그대로 쓴다.
+    const settings = JSON.parse(fs.readFileSync(path.join(profile, 'settings.json'), 'utf8'));
+    fs.writeFileSync(path.join(profile, 'settings.json'), JSON.stringify({ ...settings, translate: { ...settings.translate, engine: 'claude' } }));
+    app = await launch();
+    win = await app.firstWindow();
+    await win.waitForSelector(`${leftC} canvas`, { timeout: 20000 });
+    // 프로젝트가 대조까지 되살렸으면 그대로 두고, 아니면 버튼으로 연다. 어느 쪽이든 번역은 다시 하지 않는다.
+    await win.waitForTimeout(1500);
+    if (!await win.locator('.pdf-pane[data-side=right].loaded').count()) await win.click('#btn-layout-compare');
+    await win.waitForSelector(`${rightC} canvas`, { timeout: 20000 });
+    expect(runs()).toBe(1);
+  } finally { await app.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('대조를 눌러 시작한 번역이 실패하면 원문 보기로 돌아온다', async () => {
+  const { dir, src, env } = setup('fail');
+  const broken = path.join(dir, 'broken');
+  fs.writeFileSync(broken, '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+  const app = await electron.launch({ args: [MAIN, `--user-data-dir=${USER_DATA}`, src], env: { ...env, WCOMPARE_TRANSPAPER: broken } });
+  try {
+    const win = await app.firstWindow();
+    win.on('dialog', dialog => dialog.accept()); // '번역 실패' 알림
+    await win.waitForSelector(`${leftC} canvas`, { timeout: 20000 });
+    await win.click('#btn-layout-compare');
+    await expect(win.locator('#btn-layout-original')).toHaveClass(/\bon\b/, { timeout: 15000 });
+    await expect(win.locator('#btn-translate')).toBeEnabled();
+  } finally { await app.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('한눈에에서도 완료 쪽수·%·완료 예상이 보이고, 취소하면 다음 번역이 처음부터 센다', async () => {
+  const { dir, src, env } = setup('strip', 4);
+  const profile = path.join(dir, 'profile'); // 보기 형태·창 크기를 바꾸므로 다른 테스트와 나눠 쓴다
+  fs.mkdirSync(profile);
+  fs.writeFileSync(path.join(profile, 'settings.json'), JSON.stringify({ translate: { engine: 'agy' }, workspaceDir: path.join(dir, 'storage') }));
+  const app = await electron.launch({ args: [MAIN, `--user-data-dir=${profile}`, src], env });
+  try {
+    const win = await app.firstWindow();
+    await win.waitForSelector(`${leftC} canvas`, { timeout: 20000 });
+    const row = win.locator('#translate-status');
+    await expect(row).toBeHidden();
+    await win.click('#btn-layout-learn');
+    await win.click('#btn-translate');
+    await expect(win.locator('.pdf-pane[data-side=right]')).toBeHidden();
+    await expect(row).toBeVisible();
+    await expect(row).toContainText('1 / 5 페이지 완료 · 20%');
+    await expect(row).toContainText('2 / 5 페이지 완료 · 40%', { timeout: 10000 });
+    await expect(row).toContainText(/\d{2}:\d{2} 완료 예상 · [\d.]+초\/페이지/);
+    // 좁은 창에서도 글이 잘리지 않는다
+    await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(640, 600));
+    await expect.poll(() => row.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(0);
+    // 번역본이 들어올 창이 보이면 오버레이가 맡는다
+    await win.evaluate(() => document.getElementById('btn-layout-compare').click());
+    await expect(row).toBeHidden();
+    await expect(win.locator('.pdf-pane[data-side=right] .pdf-busy')).toContainText('/ 5 페이지');
+
+    await win.evaluate(() => document.getElementById('btn-translate').click()); // 취소
+    await expect(win.locator('#btn-translate')).toHaveText('한국어 번역 ▶');
+    await expect(win.locator('.pdf-pane[data-side=right] .pdf-busy')).toBeHidden();
+    await win.evaluate(() => document.getElementById('btn-translate').click());
+    const busy = win.locator('.pdf-pane[data-side=right] .pdf-busy');
+    await expect(busy).toContainText(/[01] \/ 5 페이지 완료/);
+    await expect(busy).not.toContainText('2 / 5');
+  } finally { await app.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('번역하면 결과가 반대편 pane에 열린다', async () => {
   const { dir, src, env } = setup('run');
   const app = await electron.launch({ args: [MAIN, `--user-data-dir=${USER_DATA}`, src], env });
@@ -139,7 +226,7 @@ test('Codex direct PDF: no transpaper, model gpt-6-astra, generated PDF opens on
  try{
  const win=await app.firstWindow();await win.waitForSelector(`${leftC} canvas`);
  await win.click('#btn-translate');
- await expect(win.locator('.pdf-pane[data-side=right] .pdf-busy')).toContainText('PDF 전체');
+ await expect(win.locator('.pdf-pane[data-side=right] .pdf-busy')).toContainText('PDF 전체 2페이지');
  await win.waitForSelector(`${rightC} canvas`,{timeout:15000});
  const log=JSON.parse(fs.readFileSync(path.join(dir,'log')));expect(log.args).toContain('gpt-6-astra');expect(log.text).toContain('원본과 동일한 형태');
  expect(storedTranslations(path.join(dir,'storage'),src)).not.toHaveLength(0);

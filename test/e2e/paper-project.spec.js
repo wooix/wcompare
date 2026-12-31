@@ -31,7 +31,7 @@ test('a saved paper project reopens source, translation, explanation and summary
       BrowserWindow.getAllWindows()[0].webContents.send('menu:project-reveal');
     });
     await expect.poll(() => app.evaluate(() => global.projectRevealed)).toMatch(/\.wcproj$/);
-    await win.click('#btn-layout-explain');
+    await win.click('#btn-layout-interpret');
     await win.click('.explanation-generate');
     await expect(win.frameLocator('.pdf-explanation iframe').locator('#reader h1')).toBeVisible({ timeout: 20000 });
     await win.locator('#chk-summary').check();
@@ -49,8 +49,8 @@ test('a saved paper project reopens source, translation, explanation and summary
       const projects = await window.wcompare.project.recents();
       await window.wcompare.project.openRecent(projects[0].id);
     });
-    // 마지막 배치('웹 설명' + 요약)가 자동 복원된다 — 버튼을 누르지 않는다.
-    await expect(win.locator('#btn-layout-explain')).toHaveClass(/on/);
+    // 마지막 배치('논문해석' + 요약)가 자동 복원된다 — 버튼을 누르지 않는다.
+    await expect(win.locator('#btn-layout-interpret')).toHaveClass(/\bon\b/);
     await expect(win.locator('#chk-summary')).toBeChecked();
     await expect(win.locator('.pdf-pane[data-side=right]')).toHaveClass(/loaded/);
     await expect(win.frameLocator('.pdf-explanation iframe').locator('#reader h1')).toBeVisible();
@@ -59,6 +59,7 @@ test('a saved paper project reopens source, translation, explanation and summary
     await expect(win.locator('.pdf-pane[data-side=left] canvas').first()).toBeVisible();
     await expect(win.locator('.pdf-pane[data-side=right] canvas').first()).toBeVisible();
     expect(fixture.calls()).toHaveLength(1);
+    expect(fixture.translations()).toHaveLength(0); // 이미 있던 번역본을 쓴다
   } finally {
     if (app) await app.close();
     fs.rmSync(fixture.dir, { recursive: true, force: true });

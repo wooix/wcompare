@@ -5,7 +5,7 @@ const os = require('node:os');
 const path = require('node:path');
 
 const {
-  resolveBin, outputPathFor, translationCandidates, isProgressLine, pathDirs, translate,
+  resolveBin, outputPathFor, translationCandidates, isProgressLine, finishedPage, pathDirs, translate,
   buildTranslateArgs, parseModelList,
 } = require('../src/main/transpaper.js');
 
@@ -104,6 +104,34 @@ test('translate: output 오버라이드가 주어지면 outputPathFor 대신 그
   assert.equal(job.output, custom, '반환 객체의 output이 지정 경로여야 한다');
   const res = await job.promise;
   assert.equal(res.output, custom, 'promise 결과의 output도 지정 경로여야 한다');
+});
+
+test('finishedPage: 끝났다고 적힌 줄만 완료로 센다', () => {
+  for (const [line, page] of [
+    ['page 0: translated 12 blocks, 0 overflowed', 0],
+    ['page 4: translated 1 block, 0 overflowed', 4],
+    ['  page 7: translation failed (x); keeping original', 7],
+    ['page 9: skipped (no text)', 9],
+  ]) assert.equal(finishedPage(line), page, line);
+  for (const line of ['page 2: starting translation', 'page 3: loading', 'page 3: waiting', 'page 2: retrying after an error',
+    'page 2: translation failed (x); retrying', 'page 5: translating 3 blocks', 'page 5: something new', 'page 5:', 'wrote out', '']) {
+    assert.equal(finishedPage(line), null, line);
+  }
+});
+
+test('translate: 같은 쪽을 두 번 알려도 한 번만 세고, 쪽 번호를 진행으로 착각하지 않는다', async () => {
+  const { p: bin } = tmpExec('transpaper');
+  fs.writeFileSync(bin, ['#!/bin/sh',
+    'echo "page 7: translated 3 blocks, 0 overflowed"',
+    'echo "page 7: translated 3 blocks, 0 overflowed"',
+    'echo "page 2: retrying after an error"',
+    'echo "page 2: translation failed (x); keeping original"',
+    'echo "wrote out"', ''].join('\n'), { mode: 0o755 });
+  const seen = [];
+  const res = await translate('/some/input.pdf', { output: '/tmp/unused.ko.pdf', env: { WCOMPARE_TRANSPAPER: bin, PATH: '' },
+    onProgress: d => seen.push(d.done) }).promise;
+  assert.deepEqual(seen, [1, 2]);
+  assert.equal(res.pages, 2);
 });
 
 // ===== buildTranslateArgs (순수 함수) =====

@@ -162,6 +162,38 @@ export function createPdfViewer(hostEl) {
     return pages;
   }
 
+  // 'Figure 5' · 'Table 1' 같은 캡션의 자리(쪽 안의 비율 0~1). 줄 맨 앞에서 시작하는 것만 보고, 본문의
+  // "Figure 5 shows…"와 겹치면 본문과 글꼴이 다른 줄(캡션 머리는 굵은 글씨다)을 고른다. 못 찾으면 null.
+  async function locateCaption(n, label) {
+    const source = doc;
+    if (!source || !Number.isInteger(n) || n < 1 || n > source.numPages) return null;
+    const page = await source.getPage(n);
+    const content = await page.getTextContent();
+    if (doc !== source) return null;
+    const fonts = new Map();
+    const lines = [];
+    let line = null;
+    for (const item of content.items) {
+      if (typeof item.str !== 'string') continue;
+      if (item.str.trim()) {
+        fonts.set(item.fontName, (fonts.get(item.fontName) || 0) + item.str.length);
+        line ||= { text: '', item };
+      }
+      if (line) line.text += item.str;
+      if (item.hasEOL && line) { lines.push(line); line = null; }
+    }
+    if (line) lines.push(line);
+    const body = [...fonts].sort((a, b) => b[1] - a[1])[0]?.[0];
+    const [kind, number] = label.split(' ');
+    const pattern = new RegExp(`^\\s*${kind}\\s*${number}(?![\\d.]*\\d)`);
+    const matches = lines.filter(entry => pattern.test(entry.text));
+    const found = matches.find(entry => entry.item.fontName !== body) || matches[0];
+    if (!found) return null;
+    const viewport = page.getViewport({ scale: 1 });
+    const [x, y] = viewport.convertToViewportPoint(found.item.transform[4], found.item.transform[5]);
+    return { x: Math.min(1, Math.max(0, x / viewport.width)), y: Math.min(1, Math.max(0, y / viewport.height)) };
+  }
+
   // 문서 전체 텍스트 — 페이지 배열을 빈 줄로 이어 붙인 것(기존 '전체 텍스트 복사' 계약 유지).
   async function getFullText() {
     return (await getPageTexts()).join('\n\n');
@@ -273,6 +305,7 @@ export function createPdfViewer(hostEl) {
     getFullText,
     getPageTexts,
     getTitle,
+    locateCaption,
     destToPage,
     // 목차. goToDestination은 위의 몽키패치를 지나므로 링크 히스토리(뒤로/앞으로)가 그대로 작동한다.
     getOutline: () => (doc ? doc.getOutline() : Promise.resolve(null)),

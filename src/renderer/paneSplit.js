@@ -143,7 +143,10 @@ function bindSplitDrag(el, move) {
 
 // The PDF and the reader share only the space left after the outline and summary.
 // Flex proportions keep that split when either optional panel opens or the window resizes.
-function createReaderSplit(host, pdf, reader, onResize) {
+// readers: panels that take turns in the same place; only one of them is visible at a time.
+function createReaderSplit(host, pdf, readers, onResize) {
+  const panels = [readers].flat();
+  const reader = panels[0];
   const key = 'wc-pdf-reader-percent';
   const min = 15, max = 85, initial = 40;
   const handle = document.createElement('div');
@@ -175,7 +178,7 @@ function createReaderSplit(host, pdf, reader, onResize) {
   apply(Number.isFinite(saved) && saved >= min && saved <= max ? saved : initial);
   bindSplitDrag(handle, x => {
     const left = pdf.getBoundingClientRect();
-    const right = reader.getBoundingClientRect();
+    const right = (panels.find(panel => panel.offsetWidth) || reader).getBoundingClientRect();
     const width = left.width + right.width;
     if (width) change(100 * (x - left.left - handle.offsetWidth / 2) / width);
   });

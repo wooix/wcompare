@@ -2,7 +2,7 @@ const { test, expect, _electron: electron } = require('@playwright/test');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { explanationFixture } = require('../helpers/explanationFixture');
+const { explanationFixture, saveLegacyReader } =require('../helpers/explanationFixture');
 const papers = require('../../src/main/paperProjects');
 const archive = require('../../src/main/projectArchive');
 
@@ -52,6 +52,7 @@ test('exports a paper through the File menu and imports the whole saved project 
   test.setTimeout(90000);
   const fixture = explanationFixture();
   fs.mkdirSync(fixture.cache,{recursive:true});
+  saveLegacyReader(fixture.input, path.join(fixture.cache, 'explanations')); // 예전 버전이 만든 웹 설명
   const original = papers.ensure(fixture.cache, fixture.input);
   papers.saveSummary(original, { overview: '프로젝트에 저장된 요약' }, {});
   papers.saveSummary({ ...original, document: 'translation' }, { overview: '번역본에 저장한 요약' }, {});
@@ -99,12 +100,15 @@ test('exports a paper through the File menu and imports the whole saved project 
     const markerIds = name => JSON.parse(fs.readFileSync(path.join(own.root, 'annotations', name), 'utf8')).markers.map(mark => mark.id);
     expect(markerIds('original.json')).toEqual(['source-highlight']);
     expect(markerIds('translation.json')).toEqual(['translation-underline']);
-    for (const [layout, note] of [['explain', 'web-note'], ['interpret', 'interpret-note']]) {
-      await win.click('#btn-layout-' + layout);
-      await win.click('.explanation-generate');
-      await expect(frames(win).locator('#reader h1')).toBeVisible({ timeout: 20000 });
-      await saveHighlight(win, note);
-    }
+    await win.click('#btn-layout-interpret');
+    await win.click('.explanation-legacy');
+    await expect(frames(win).locator('#reader .cover h1')).toBeVisible({ timeout: 20000 });
+    await saveHighlight(win, 'web-note');
+    await win.click('.explanation-legacy');
+    await win.click('.explanation-generate');
+    await expect(frames(win).locator('.folio-bar')).toBeVisible({ timeout: 20000 });
+    await expect(frames(win).locator('#reader h1')).toBeVisible({ timeout: 20000 });
+    await saveHighlight(win, 'interpret-note');
     await win.locator('#chk-summary').check();
     await win.locator('#btn-paper-notes').click();
     const notes = win.locator('#paper-notes');
@@ -177,13 +181,14 @@ test('exports a paper through the File menu and imports the whole saved project 
       expect(papers.loadSummary({ ...paper, document: 'translation' }).parts.overview).toBe('번역본에 저장한 요약');
     }
     expect(await frames(restored).locator('body').evaluate((_node, key) => JSON.parse(localStorage.getItem(key))[0].id, key)).toBe('interpret-note');
-    await restored.click('#btn-layout-explain');
-    await expect(frames(restored).locator('#reader h1')).toBeVisible();
+    await restored.click('.explanation-legacy');
+    await expect(frames(restored).locator('#reader .cover h1')).toBeVisible();
     expect(await frames(restored).locator('body').evaluate((_node, key) => JSON.parse(localStorage.getItem(key))[0].id, key)).toBe('web-note');
     await restored.click('#btn-layout-compare');
     await expect(restored.locator('.pdf-pane[data-side=left] .wc-mark-highlight')).toHaveCount(1);
     await expect(restored.locator('.pdf-pane[data-side=right] .wc-mark-underline')).toHaveCount(1);
-    expect(fixture.calls()).toHaveLength(2);
+    expect(fixture.calls()).toHaveLength(1);
+    expect(fixture.translations()).toHaveLength(0);
   } finally {
     if (app) await app.close();
     fs.rmSync(fixture.dir, { recursive: true, force: true });

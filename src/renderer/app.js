@@ -12,6 +12,8 @@ import { prepareReadingSource, READING_VERSION } from '../shared/readingSource.j
 import { createSummaryPanel } from './summaryPanel.js';
 import { createPaperNotesPanel } from './paperNotesPanel.js';
 import { createExplanationPanel } from './explanationPanel.js';
+import { createLearningPanel } from './learningPanel.js';
+import { createTranslationProgress, countText, etaText } from '../shared/translationProgress.js';
 import { createPaneSplit, createReaderSplit } from './paneSplit.js';
 import './modern.css';
 import './paperNotes.css';
@@ -113,6 +115,7 @@ let paperNotesPanel = null;
 let syncMenu = null; // Sync 버튼 옆 동기화 설정 팝오버 — 아래 버튼 배선 자리에서 한 번 만든다
 let explanationPanel = null;
 let explanationSource = null;
+let learningPanel = null; // 한눈에 — 논문해석과 따로 움직인다
 let paneSplit = null; // 요약 폭 드래그 손잡이 — dualView와 요약 패널이 생긴 뒤에 만들어진다
 let memoView = null; // memo 모드 3열 뷰 — 처음 memo 모드에 들어갈 때 만든다
 // 메모 번역 진행 상태. PDF 번역(translating/translateStart/translateTimer)과 같은 짜임이다 —
@@ -196,9 +199,9 @@ let pdfPageEdited = false; // 페이지 입력의 실제 사용자 수정만 이
 // ===== PDF 보기 형태 =====
 // 대조는 원문과 번역, 설명은 선택한 PDF와 HTML을 표시하며 요약은 독립적으로 켠다.
 // 표시 취향은 localStorage에 저장하고, 기존 보기 형태의 요약 선택도 이어받는다.
-// 'original'은 PDF 하나만 전체 폭으로 읽는 기본 형태다. 대조·웹 설명·논문 해석 버튼은
+// 'original'은 PDF 하나만 전체 폭으로 읽는 기본 형태다. 한눈에·대조·논문해석 버튼은
 // 다시 누르면 이 형태로 돌아온다.
-const LAYOUTS = ['original', 'compare', 'explain', 'interpret'];
+const LAYOUTS = ['original', 'learn', 'compare', 'interpret'];
 const SUMMARY_KINDS = ['overview', 'narrative', 'sections', 'flow'];
 const SUMMARY_LABEL = { overview: '핵심 파악', narrative: '작동 원리', sections: '근거 확인', flow: '한눈에 보기' };
 let layout = 'original';
@@ -243,9 +246,64 @@ function syncExplanationDoc() {
     explanationSource = paths.find(p => !/\.ko\.pdf$/i.test(p)) || paths[0] || null;
   }
   const side = pdfPaths.left === explanationSource ? 'left' : 'right';
-  const kind = layout === 'interpret' ? 'interpretation' : layout === 'explain' ? 'web' : (explanationPanel?.getKind() || 'web');
-  const doc = { path: explanationSource, hash: pdfHashes[side], kind };
-  return explanationPanel?.setDocument(doc);
+  return explanationPanel?.setDocument({ path: explanationSource, hash: pdfHashes[side] });
+}
+
+// 한눈에가 다루는 논문 — 지금 보는 문서의 논문이다. shown은 보이는 자리, side는 그 논문의 원문이,
+// translation은 번역본이 열린 자리다(없으면 null). 옆에 연 다른 논문은 논문 키가 달라 번역본으로 치지 않는다.
+function learningDoc() {
+  const shown = [representativeSide, 'left', 'right'].find(side => pdfPaths[side]);
+  if (!shown) return null;
+  const path = pdfPaths[shown];
+  const key = pdfProjects.get(path)?.paperKey;
+  const find = kind => (key && ['left', 'right'].find(candidate => {
+    const paper = pdfProjects.get(pdfPaths[candidate]);
+    return paper?.paperKey === key && paper.document === kind;
+  })) || null;
+  const side = find('original');
+  return { key: key || path, path: side ? pdfPaths[side] : path, side, shown, translation: find('translation') };
+}
+// ⇄로 갈 수 있는 곳: 이미 열린 짝({ side })이나, 아직 열지 않은 이 논문의 번역본({ side: 빈 자리, open: 경로 }).
+function learningCounterpart(doc = learningDoc()) {
+  if (!doc) return null;
+  const side = doc.shown === doc.side ? doc.translation : doc.side;
+  if (side) return { side };
+  const empty = ['left', 'right'].find(candidate => !pdfPaths[candidate]);
+  const stored = doc.shown === doc.side && translationInfo.source === doc.path && translationInfo.targets[0];
+  return empty && stored ? { side: empty, open: stored } : null;
+}
+function showLearningSide(side) {
+  if (representativeSide === side) return;
+  representativeSide = side;
+  applyLayout();
+}
+let learningSwitching = false;
+// 원문 ↔ 번역본. 읽던 쪽과 쪽 안의 위치를 그대로 이어 간다. 학습 패널은 건드리지 않는다.
+async function switchLearningSide() {
+  let doc = learningDoc();
+  let next = learningCounterpart(doc);
+  if (!next || learningSwitching || reloadingFiles || readingBatched()) return;
+  if (next.open) {
+    const { shown } = doc;
+    const source = pdfPaths[shown];
+    const id = projectLoadId;
+    representativeSide = shown; // 빈 자리에 문서가 들어오는 동안 보던 문서를 지킨다
+    learningSwitching = true;
+    try { await openPdfOrThrow(next.side, next.open, () => id === projectLoadId && pdfPaths[shown] === source); }
+    catch (error) { setStatus('번역본을 열지 못했습니다: ' + ipcMessage(error)); return; }
+    finally { learningSwitching = false; }
+    if (layout !== 'learn' || id !== projectLoadId || pdfPaths[shown] !== source) return;
+    doc = learningDoc();
+    next = learningCounterpart(doc);
+    if (!next || next.open) { setStatus('이 논문의 번역본인지 확인할 수 없어 전환하지 않았습니다.'); return; }
+  }
+  const position = dualView.capturePosition(doc.shown);
+  showLearningSide(next.side);
+  if (position) dualView.restorePosition(next.side, position);
+}
+function syncLearning() {
+  if (layout === 'learn') learningPanel?.show(learningDoc());
+  else learningPanel?.hide();
 }
 
 function syncPaperNotes() {
@@ -285,6 +343,8 @@ function applyLayout() {
   updatePdfBtns();
   if (pdfState) renderPageControls(pdfState);
   syncNotesPage();
+  syncLearning();
+  if (translating) showTranslateProgress(); // 진행 표시가 놓일 자리가 바뀌었을 수 있다
   reading.touch(); // 형태·요약·메모·보이는 쪽
 }
 // 원문이 놓인 쪽. 프로젝트가 알려 주면 그것을, 아니면 파일 이름(.ko.pdf가 번역본)으로 가린다.
@@ -294,21 +354,51 @@ function originalSide() {
     || sides.find(side => pdfProjects.get(pdfPaths[side])?.document !== 'translation' && !/\.ko\.pdf$/i.test(pdfPaths[side]))
     || sides[0] || null;
 }
-// 프로그램 경로(메뉴·MCP·프로젝트 복원)는 요청한 형태를 그대로 고른다. 되돌리기는 버튼만 한다.
+// 프로그램 경로(MCP·프로젝트 복원)는 요청한 형태를 그대로 고른다. 되돌리기는 버튼만 한다.
+// 형태를 고르는 것만으로 번역·해설 같은 비용이 드는 작업을 시작하지 않는다.
 function setLayout(l) {
+  if (l === 'explain') l = 'interpret'; // 없어진 웹 설명 보기: 예전 프로젝트와 MCP 명령
   if (!LAYOUTS.includes(l)) return;
   // 원문 보기로 들어올 때는 원문을 보여 준다. 그 뒤 번역본으로 바꾸는 것은 ⇄ 버튼의 몫이다.
   if (l === 'original' && layout !== 'original') representativeSide = originalSide() || representativeSide;
+  // 대조에서 배우기로 들어올 때는 원문부터 보여 준다. 하나만 보던 형태에서는 보던 문서를 이어 간다.
+  if (l === 'learn' && layout === 'compare') representativeSide = learningDoc()?.side || representativeSide;
+  const entering = l === 'interpret' && layout !== l;
   layout = l;
   applyLayout();
+  if (entering) void explanationPanel?.refresh(); // 다른 보기에 있는 동안 번역본이 바뀌었을 수 있다
 }
 // 툴바 버튼: 켜져 있는 형태를 다시 누르면 원문 보기로 돌아가고, 다른 형태에서는 그 형태를 고른다.
 function toggleLayout(l) {
   if (readingHolds) readingLayoutPicked = true;
-  setLayout(l === layout && l !== 'original' ? 'original' : l);
+  const next = l === layout && l !== 'original' ? 'original' : l;
+  if (next === 'compare') requestCompare();
+  else setLayout(next);
+}
+// 사용자가 직접 고른 대조(버튼·메뉴)에 번역본이 없으면 번역부터 한다. 저장된 번역본이 있으면 그것을 열 뿐이다.
+function requestCompare() {
+  if (readingHolds) readingLayoutPicked = true;
+  if (!translating && !readingHolds && onlyOriginalOpen()) {
+    void translatePdf(false, { compare: true });
+    return;
+  }
+  setLayout('compare');
+  if (readingHolds) void compareWhenOpened();
+}
+// 문서를 여는 중에 대조를 눌렀다 — 다 열린 뒤에도 원문뿐이고 여전히 대조면 그때 번역한다.
+async function compareWhenOpened() {
+  const limit = Date.now() + 20000;
+  while (readingHolds && Date.now() < limit) await twoFrames();
+  if (!readingHolds && layout === 'compare' && !translating && onlyOriginalOpen()) await translatePdf(false, { compare: true });
+}
+function onlyOriginalOpen() {
+  const sides = loadedPdfSides();
+  const file = pdfPaths[sides[0]];
+  return sides.length === 1 && mode === 'pdf' && !presenting()
+    && pdfProjects.get(file)?.document !== 'translation' && !/\.ko\.pdf$/i.test(file);
 }
 // 문서를 열거나 닫은 뒤의 기본 형태. PDF가 하나면 원문만 전체 폭으로, 둘이 되면 대조로.
-// 웹 설명·논문 해석은 문서 수와 무관하므로 건드리지 않는다.
+// 한눈에·논문해석은 문서 수와 무관하므로 건드리지 않는다.
 function autoLayoutForDocs() {
   const count = ['left', 'right'].filter(side => pdfPaths[side]).length;
   if (count === 2 && layout === 'original' && !readingLayoutPicked) setLayout('compare');
@@ -465,18 +555,26 @@ function movesPage(event) {
   if (el?.closest('#pdf-page-nav')) return event.type !== 'wheel';
   if (event.type === 'wheel') return !!el?.closest('.pdf-panes');
   return event.type === 'keydown' && PAGE_KEYS.has(event.key)
-    && !el?.closest('input, textarea, select, [contenteditable="true"], dialog, #pdf-workspace, #project-tabs');
+    && !el?.closest('input, textarea, select, [contenteditable="true"], dialog, #pdf-workspace, #project-tabs, .learning-panel');
+}
+// 문서를 읽어 자리에 올리거나 프로젝트를 되살리는 동안에는 ⇄를 잠근다 — 실리는 중인 문서를 옮기면 뷰어와 경로가 어긋난다.
+let switchLocks = 0;
+function lockSwitch() {
+  if (!switchLocks++) updateSwitchBtn();
+  return () => { if (!--switchLocks) updateSwitchBtn(); };
 }
 const reading = {
   ...readingCore,
   hold() {
     if (!readingHolds++) { readingInput = false; readingLayoutPicked = false; readingMoved = false; }
     const release = readingCore.hold();
+    const unlock = lockSwitch();
     let held = true;
     return () => {
       if (!held) return;
       held = false;
       readingHolds--;
+      unlock();
       release();
     };
   },
@@ -611,6 +709,7 @@ async function adoptReadingProject(isCurrent = () => true, { restore = true, loa
       reading.activate(project);
     }
     settled = true;
+    syncLearning(); // 되살리는 동안 미뤄 둔 원문 열기가 있으면 이제 한다
     // 화면이 이 프로젝트의 것이 되었다 → 탭에 올린다. 전환 도중의 중간 구성은 위(readingBatched)에서 걸러져 여기 오지 않고,
     // 번역본은 원문과 같은 프로젝트라 탭이 따로 생기지 않는다.
     if (origin && project && mode === 'pdf') {
@@ -757,6 +856,7 @@ function ensureDualView() {
   // 요약 패널은 dualView가 만든 .pdf-panes와 형제로 붙는다(네 번째 열).
   // 던진 오류는 패널이 스스로 인라인 표시하므로 여기서 try/catch로 감싸지 않는다.
   explanationPanel = createExplanationPanel($('pdfview'), {
+    onGenerated: () => void refreshTranslationInfo(), // 해석하면서 번역본이 새로 생겼을 수 있다
     getPages: p => dualView.getPageTexts(pdfPaths.left === p ? 'left' : 'right'),
     getOutline: async p => {
       const side = pdfPaths.left === p ? 'left' : 'right';
@@ -764,7 +864,46 @@ function ensureDualView() {
       return Promise.all(items.map(async item => ({ title: item.title, depth: item.depth, page: await dualView.destToPage(side, item.dest) })));
     },
   });
-  createReaderSplit($('pdfview'), $('pdfview').querySelector('.pdf-panes'), explanationPanel.el, () => dualView.relayout());
+  learningPanel = createLearningPanel($('pdfview'), {
+    hasSource: () => !!learningDoc()?.side,
+    canOpen: () => !readingBatched() && !translating && !reloadingFiles, // 프로젝트를 여는 중이면 다 열린 뒤에 다시 온다
+    openSource: async (path, wanted) => {
+      const side = ['left', 'right'].find(candidate => !pdfPaths[candidate]);
+      if (!side) throw new Error('원문을 열 빈 자리가 없습니다. 다른 문서를 하나 닫아 주세요.');
+      const id = projectLoadId;
+      representativeSide = side === 'left' ? 'right' : 'left'; // 보던 번역본은 그대로 두고 옆에 연다
+      // 자리에 올라간 뒤에는 학습 보기를 끄더라도 여는 일을 끝까지 마친다(마커·요약·번역 정보).
+      await openPdfOrThrow(side, path, () => id === projectLoadId && (pdfPaths[side] ? pdfPaths[side] === path : wanted()));
+    },
+    sourceHash: () => pdfHashes[learningDoc()?.side] || null,
+    // 프로젝트를 여는 중이면 저장된 쪽을 되살리는 일이 근거 이동을 덮는다(처음 1초의 클릭) → 끝나기를 기다린다.
+    settled: async () => {
+      const limit = Date.now() + 5000;
+      while (readingHolds && Date.now() < limit) await twoFrames();
+      if (readingHolds) readingMoved = true; // 너무 오래 걸리면 쪽 복원 쪽이 양보한다
+    },
+    // 돌아갈 자리는 지금 보는 문서(원문이든 번역본이든)의 것이다.
+    capture() {
+      const doc = learningDoc();
+      const position = doc && dualView.capturePosition(doc.shown);
+      return position ? { ...position, path: pdfPaths[doc.shown] } : null;
+    },
+    restore(position) {
+      const doc = learningDoc();
+      const side = doc && [doc.side, doc.translation].find(candidate => candidate && pdfPaths[candidate] === position.path);
+      if (!side) return false;
+      showLearningSide(side);
+      return dualView.restorePosition(side, position);
+    },
+    // 근거의 쪽과 위치는 원문 것이다 → 번역본을 보던 중이면 원문으로 바꾼 뒤 옮긴다.
+    show: (page, caption) => {
+      const side = learningDoc()?.side;
+      if (!side) return null;
+      showLearningSide(side);
+      return dualView.showEvidence(side, page, caption);
+    },
+  });
+  createReaderSplit($('pdfview'), $('pdfview').querySelector('.pdf-panes'), [explanationPanel.el, learningPanel.el], () => dualView.relayout());
   const sidePanel = document.createElement('div');
   sidePanel.className = 'pdf-side-panel';
   $('pdfview').appendChild(sidePanel);
@@ -912,6 +1051,7 @@ function setMode(m) {
   if (m === 'memo') { ensureMemoView(); memoView.layout(); refreshMemoBtns(); }
   updatePdfBtns();
   updateTocBtn();
+  if (translating) showTranslateProgress(); // 다른 화면으로 가도 진행은 보인다
 }
 // 열기 본체 — 실패를 그대로 던진다. 오류를 자기 자리에 표시하는 호출자(URL 패널)가 쓴다.
 // PowerPoint는 main이 PDF 미리보기로 바꾸는 동안(처음 한 번, 수 초) 기다려야 한다. 그동안 문서가 들어올
@@ -942,7 +1082,11 @@ function showConverting(side, p) {
     if (timer) { dualView.setBusy(side, null); setStatus(''); }
   };
 }
-async function openPdfOrThrow(side, p, isCurrent = () => true) {
+async function openPdfOrThrow(side, p, isCurrent) {
+  const unlock = lockSwitch(); // 파일을 읽는 동안(hold 이전)부터 잠근다
+  try { return await loadPdfInto(side, p, isCurrent); } finally { unlock(); }
+}
+async function loadPdfInto(side, p, isCurrent = () => true) {
   // 새 문서를 고르면 발표(와 준비 중이던 시작)는 끝난다. 발표 중이 아니면 기다림 없이 곧바로 읽기를 시작한다.
   presentationRun++;
   if (presenting()) await stopPresentation();
@@ -1043,7 +1187,8 @@ window.addEventListener('pagehide', () => {
 
 // 좌우 교체 — 뷰어 문서와 경로를 함께 맞바꾼다.
 async function switchSides() {
-  if (translating || presenting()) return; // 발표 중인 문서의 자리를 바꾸지 않는다
+  if (translating || presenting() || switchLocks) return; // 발표 중이거나 열리는 중인 문서의 자리를 바꾸지 않는다
+  if (layout === 'learn') { await switchLearningSide(); return; }
   if (layout !== 'compare') {
     const next = representativeSide === 'left' ? 'right' : 'left';
     if (pdfPaths[next]) representativeSide = next;
@@ -1266,10 +1411,8 @@ async function restoreSummary(docPath) {
 // 한쪽에만 PDF가 열려 있을 때, 그 PDF를 한국어로 번역해 반대편 pane에 띄운다.
 let translating = false;
 let translateTarget = null; // 진행 상황을 띄울 빈 pane
-let translateDone = 0;
-let translateTotal = 0;
+let translateProgress = null; // 이번 번역의 진행 계산기(translationProgress.js). 번역마다 새로 만든다
 let directCodexPdf = false;
-let translateStage = '';
 let translateNative = null; // PowerPoint 원문을 번역하는 중이면 그 문서 정보({ name, … })
 let translateMessage = ''; // main이 알려 준 현재 단계 문장(있을 때만)
 let localPdfEnabled = false;
@@ -1284,38 +1427,46 @@ function fmtDuration(sec) {
   return `${m}:${String(s % 60).padStart(2, '0')}`;
 }
 
-// 경과 시간 + 남은 시간 추정. 1페이지 = agy 1회로 페이지당 시간이 균일해 done 기준 선형 추정이 잘 맞는다.
-// done=0이면 아직 페이지당 시간을 몰라 남은 시간은 표기하지 않는다.
-function progressTimes(done, total, elapsedSec) {
-  const elapsed = fmtDuration(elapsedSec);
-  if (!done || !total) return { elapsed, eta: null };
-  const perPage = elapsedSec / done;
-  return { elapsed, eta: fmtDuration(perPage * (total - done)) };
+// 지금 보여 줄 진행 문구. PDF는 끝난 쪽, PowerPoint는 끝난 문단을 센다.
+function translateProgressState() {
+  const now = Date.now();
+  const view = translateProgress.view(now);
+  const unit = translateNative ? '문단' : '페이지';
+  const elapsed = `경과 ${fmtDuration((now - translateStart) / 1000)}`;
+  const title = '한국어 번역 중…';
+  // 끝난 수를 아직 듣지 못한 엔진(Codex·PowerPoint)은 0%라고 하지 않고 무엇을 하는 중인지만 말한다.
+  const counted = view.total > 0 && (view.done > 0 || !(directCodexPdf || translateNative));
+  const count = counted ? countText(view, unit) : '';
+  const ratio = counted ? view.done / view.total : undefined;
+  if (view.finishing) {
+    const step = translateNative ? '번역한 PowerPoint와 대조용 PDF를 만드는 중' : '번역 PDF를 마무리하는 중';
+    return { title, sub: count ? `${count} · ${step}` : step, hint: elapsed, ratio };
+  }
+  const whole = view.total ? `전체 ${view.total}${unit}` : ''; // 아는 것은 전체 수뿐이다 — 끝난 수는 말하지 않는다
+  if (view.stage === 'loading-local' && !view.done) {
+    return { title, sub: `llama-server에서 로컬 번역 모델을 불러오는 중${whole && ` · ${whole}`}`, hint: `${elapsed} · 남은 시간 계산 중…` };
+  }
+  if (translateNative && !counted) {
+    return { title, sub: translateMessage || `${translateNative.name}의 글상자·표·노트를 번역하는 중`,
+      hint: `${elapsed} · 서식을 유지한 ${translatedName(translateNative.name)}와 대조용 PDF를 함께 만듭니다` };
+  }
+  if (!counted && directCodexPdf) {
+    return { title, sub: `Codex가 원본 PDF ${whole || '전체'}를 번역하고 레이아웃을 구성하는 중`, hint: `${elapsed} · 쪽별 완료 보고를 기다리는 중` };
+  }
+  return { title, sub: count || countText(view, unit), hint: `${elapsed} · ${etaText(view, unit, now)}`, ratio };
 }
 
-// 진행 상황은 번역본이 들어올 "빈 창"에 오버레이로 보여준다.
-function showTranslateProgress(sub) {
-  if (!translateTarget) return;
-  const elapsedSec = translateStart ? (Date.now() - translateStart) / 1000 : 0;
-  const { elapsed, eta } = progressTimes(translateDone, translateTotal, elapsedSec);
-  const pages = translateTotal ? `${translateDone} / ${translateTotal} 페이지` : `${translateDone} 페이지`;
-  if (translateNative) {
-    // PowerPoint는 쪽 단위가 아니라 글상자·표·노트를 한꺼번에 옮긴 뒤 같은 형식으로 다시 쓴다 → 단계와 경과 시간만 보여 준다.
-    dualView?.setBusy(translateTarget, {
-      title: '한국어 번역 중…',
-      sub: sub ?? (translateMessage || (translateStage === 'loading-local' ? 'llama-server에서 로컬 번역 모델을 불러오는 중'
-        : `${translateNative.name}의 글상자·표·노트를 번역하는 중`)),
-      hint: `경과 ${elapsed} · 서식을 유지한 ${translatedName(translateNative.name)}와 대조용 PDF를 함께 만듭니다`,
-    });
-    return;
-  }
-  dualView?.setBusy(translateTarget, {
-    title: '한국어 번역 중…',
-    sub: sub ?? (directCodexPdf ? 'Codex가 원본 PDF 전체를 번역하고 레이아웃을 구성하는 중'
-      : translateStage === 'loading-local' ? 'llama-server에서 로컬 번역 모델을 불러오는 중' : pages),
-    hint: directCodexPdf ? `경과 ${elapsed} · 완료된 PDF를 기다리는 중` : eta ? `경과 ${elapsed} · 남은 시간 약 ${eta}` : `경과 ${elapsed} · 남은 시간 계산 중…`,
-    ratio: !directCodexPdf && translateTotal ? translateDone / translateTotal : undefined,
-  });
+// 진행 상황은 번역본이 들어올 "빈 창"에 오버레이로 보여준다. 그 창이 숨어 있으면 화면 아래 줄에 보여 준다.
+function showTranslateProgress() {
+  if (!translateTarget || !translateProgress) return;
+  const state = translateProgressState();
+  dualView?.setBusy(translateTarget, state);
+  const row = $('translate-status');
+  row.hidden = mode === 'pdf' && (layout === 'compare' || $('pdfview').dataset.readerSide === translateTarget);
+  row.querySelector('span').textContent = `${state.title} ${state.sub} · ${state.hint}`;
+  const bar = row.querySelector('progress');
+  bar.hidden = state.ratio === undefined;
+  bar.value = Math.floor((state.ratio || 0) * 100);
 }
 
 // 번역본 삭제 — 지울 파일이 있는지는 main만 안다(경로 유도 규칙이 거기에 있다).
@@ -1364,7 +1515,6 @@ async function deleteTranslation() {
 function updatePdfBtns() {
   syncOpenFiles();
   const only = loadedPdfSides().length === 1;
-  const any = loadedPdfSides().length > 0;
 
   const d = $('btn-del-translation');
   if (d) {
@@ -1392,16 +1542,22 @@ function updatePdfBtns() {
       : ready ? '지금 보는 문서로 발표를 시작합니다 — 현재 쪽부터 (F5 = 처음부터 · ⇧F5 = 현재 쪽부터)'
         : '발표할 PDF 또는 PowerPoint를 먼저 여세요';
   }
+  updateSwitchBtn();
+}
+function updateSwitchBtn() {
+  const any = loadedPdfSides().length > 0;
   const s = $('btn-switch');
   if (s) {
-    s.disabled = translating || (layout !== 'compare' ? loadedPdfSides().length < 2 : !any);
-    s.title = translating ? '번역 중에는 교체할 수 없습니다' : layout !== 'compare' ? '표시할 원문 / 번역본을 전환합니다' : '좌우 화면을 서로 바꿉니다';
+    const learnable = layout === 'learn' && !!learningCounterpart();
+    s.disabled = translating || switchLocks > 0 || (layout === 'learn' ? !learnable : layout !== 'compare' ? loadedPdfSides().length < 2 : !any);
+    s.title = translating ? '번역 중에는 교체할 수 없습니다' : switchLocks ? '문서를 다 연 뒤에 교체할 수 있습니다' : layout === 'learn' && !learnable ? '이 논문의 번역본이 있을 때 전환할 수 있습니다' : layout !== 'compare' ? '표시할 원문 / 번역본을 전환합니다' : '좌우 화면을 서로 바꿉니다';
     s.textContent = layout !== 'compare' ? '⇄ 원문 / 번역' : '⇄ Switch';
   }
 }
 
 // force=true면 이미 번역본이 있어도 새로 만든다(⌥+클릭). 기본은 기존 번역본 재사용.
-async function translatePdf(force = false, { strict = false, sourcePath } = {}) {
+// compare=true면 대조 버튼으로 시작한 것이다: 어느 형태에서든 대조로 옮기고, 실패하면 보던 형태로 돌아간다.
+async function translatePdf(force = false, { strict = false, sourcePath, compare = false } = {}) {
   if (strict && translating) throw new Error('번역이 이미 진행 중입니다.');
   if (translating) { await window.wcompare.cancelTranslate(); return; }
   if (presenting()) { if (strict) throw new Error('발표 중에는 번역할 수 없습니다.'); return; }
@@ -1413,24 +1569,25 @@ async function translatePdf(force = false, { strict = false, sourcePath } = {}) 
   translateNative = formatOf(src);
   translateMessage = '';
   directCodexPdf = !translateNative && $('set-translate-engine').value === 'codex';
-  translateStage = '';
 
   translating = true;
   translateTarget = side === 'left' ? 'right' : 'left';
-  translateDone = 0;
-  translateTotal = pdfState?.[side]?.count || 0;
   translateStart = Date.now();
+  // PowerPoint의 전체 수는 쪽이 아니라 문단이라 main이 알려 줄 때까지 비워 둔다.
+  translateProgress = createTranslationProgress({ total: translateNative ? 0 : pdfState?.[side]?.count || 0, now: translateStart });
+  if (layout === 'learn' && !compare) showLearningSide(side); // 번역본이 옆자리에 들어와도 보던 원문을 지킨다
   // 진행 상황은 번역본이 들어올 빈 칸에 표시되고, 끝나면 원문과 나란히 놓인다 → 원문 보기에서는 대조로 연다.
-  const fromOriginal = layout === 'original';
-  if (fromOriginal) setLayout('compare');
+  const returnTo = compare || layout === 'original' ? layout : null;
+  if (returnTo) setLayout('compare');
   updatePdfBtns();
   // 분모(전체 페이지 수)는 이미 알고 있으므로 처음부터 "0 / N 페이지"로 보여준다.
-  // 1페이지 = agy 1회 호출 = 진행 1틱. 첫 틱은 1쪽 번역이 끝나야 오므로 그동안은 0/N.
+  // 첫 완료 보고는 한 쪽 번역이 끝나야 오므로 그동안은 0/N이고 남은 시간은 계산 중이다.
   showTranslateProgress();
   clearInterval(translateTimer);
   translateTimer = setInterval(() => { if (translating) showTranslateProgress(); }, 1000); // 경과 시간을 매초 갱신
   try {
     const res = await window.wcompare.translatePdf({ path: src, force });
+    if (!res.existed) void explanationPanel?.refresh(); // 이전 번역본으로 만든 해석이면 알린다
     await openPdfOrThrow(translateTarget, res.output);
     // 이미 만들어 둔 번역본은 묻지 않고 그대로 연다. 번역은 페이지마다 LLM을 부르는 작업이라
     // 논문 하나에 수 분이 걸리므로, 되묻는 순간 실수로 같은 일을 다시 시키기 쉽다.
@@ -1455,22 +1612,22 @@ async function translatePdf(force = false, { strict = false, sourcePath } = {}) 
   } finally {
     clearInterval(translateTimer);
     dualView?.setBusy(translateTarget, null);
+    $('translate-status').hidden = true;
     translating = false;
     translateTarget = null;
+    translateProgress = null;
     translateNative = null;
     translateStart = 0;
     // 취소·실패로 번역본이 열리지 않았으면 빈 칸을 남기지 않고 원문 보기로 되돌린다.
-    if (fromOriginal && layout === 'compare' && loadedPdfSides().length < 2) setLayout('original');
+    if (returnTo && layout === 'compare' && loadedPdfSides().length < 2) setLayout(returnTo === 'compare' ? 'original' : returnTo);
     updatePdfBtns();
   }
 }
 
-window.wcompare.onTranslateProgress(({ done, stage, message }) => {
-  if (!translating) return;
-  // PowerPoint 번역은 쪽 수 없이 단계만 알려 올 수 있다 — 숫자가 아닌 done으로 진행 표시를 깨지 않는다.
-  if (Number.isFinite(done)) translateDone = done;
-  if (stage) translateStage = stage;
-  if (typeof message === 'string') translateMessage = message.trim();
+window.wcompare.onTranslateProgress((report) => {
+  if (!translating || !translateProgress) return;
+  translateProgress.update(report); // 숫자 없이 단계만 와도 되고, 맞지 않는 수는 무시한다
+  if (typeof report.message === 'string') translateMessage = report.message.trim();
   showTranslateProgress();
 });
 
@@ -1874,6 +2031,7 @@ async function reloadFiles() {
       } finally { release(); }
       syncExplanationDoc();
       syncPaperNotes();
+      syncLearning();
       const changedSummary = files.find(file => file.path === summaryDoc && previousHashes[file.side] !== file.sha256);
       if (changedSummary) {
         // 경로가 같아도 내용이 바뀌었으면 이전 논문 요약을 새 PDF의 설명처럼 보여주지 않는다.
@@ -2030,6 +2188,16 @@ function runShortcutAction(id) {
 function isTextEditingTarget(target) {
   return target?.tagName === 'INPUT' || target?.tagName === 'TEXTAREA' || target?.isContentEditable;
 }
+
+// 한눈에에서 근거를 보는 중이면 Esc로 읽던 자리에 돌아간다. 열린 메뉴·창과 입력 칸의 Esc가 먼저다.
+window.addEventListener('keydown', (e) => {
+  if (e.key !== 'Escape' || e.isComposing || mode !== 'pdf' || !learningPanel?.isReturning()) return;
+  if (settingsCapture || presenting() || document.querySelector('dialog[open]') || !$('sync-menu').hidden) return;
+  if (isTextEditingTarget(e.target) || e.target?.closest?.('#pdf-workspace, .pdf-side-panel')) return;
+  e.preventDefault();
+  e.stopImmediatePropagation();
+  learningPanel.goBack();
+}, true);
 
 // 커스텀 단축키를 기존 keydown(find/zoom/back-forward)보다 "먼저" 매칭한다 → capture 단계에 등록.
 window.addEventListener('keydown', (e) => {
@@ -2845,7 +3013,7 @@ window.addEventListener('keydown', (e) => {
   // 한 쪽 보기: PageUp/PageDown과 ←/→·↑/↓로 쪽을 넘긴다(입력 중이거나 다이얼로그가 떠 있으면 제외).
   if (!(e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) && dualView.isPageMode()
       && ['PageDown', 'PageUp', 'ArrowRight', 'ArrowLeft', 'ArrowDown', 'ArrowUp'].includes(e.key)
-      && !isTextEditingTarget(e.target) && e.target?.tagName !== 'SELECT' && !e.target?.closest?.('dialog, [role=tablist]')) {
+      && !isTextEditingTarget(e.target) && e.target?.tagName !== 'SELECT' && !e.target?.closest?.('dialog, [role=tablist], .learning-panel')) {
     if (dualView.stepPage(['PageDown', 'ArrowRight', 'ArrowDown'].includes(e.key) ? 1 : -1)) e.preventDefault();
     return;
   }
@@ -2876,8 +3044,9 @@ editorApi.innerOf('left').addCommand(monaco.KeyMod.Alt | monaco.KeyCode.RightArr
 editorApi.innerOf('right').addCommand(monaco.KeyMod.Alt | monaco.KeyCode.LeftArrow, () => editorApi.copyCurrentBlock('right', 'left'));
 
 setupVim(editorApi);
-setupDnd($('editor'), (side, p) => openByPath(side, p));
-setupDnd($('pdfview'), (side, p) => openByPath(side, p));
+const registerDropped = (files) => workspacePanel?.registerDropped(files);
+setupDnd($('editor'), (side, p) => openByPath(side, p), registerDropped);
+setupDnd($('pdfview'), (side, p) => openByPath(side, p), registerDropped);
 
 // ===== 프로젝트 =====
 // 저장할 것: 좌/우 파일, 모드, 뷰 상태(sync/fit/page), PDF 마커.
@@ -3234,9 +3403,9 @@ window.wcompare.onMenu((ch) => {
   if (ch === 'menu:layout-original') { setMode('pdf'); setLayout('original'); }
   if (ch === 'menu:scroll-continuous') { setMode('pdf'); setPdfPageMode(false); }
   if (ch === 'menu:scroll-page') { setMode('pdf'); setPdfPageMode(true); }
-  if (ch === 'menu:layout-compare') { setMode('pdf'); setLayout('compare'); }
-  if (ch === 'menu:layout-explain') { setMode('pdf'); setLayout('explain'); }
+  if (ch === 'menu:layout-compare') { setMode('pdf'); requestCompare(); }
   if (ch === 'menu:layout-interpret') { setMode('pdf'); setLayout('interpret'); }
+  if (ch === 'menu:layout-learn') { setMode('pdf'); setLayout('learn'); }
   if (ch === 'menu:toggle-summary') toggleSummary();
   MENU[ch]?.();
 });
@@ -3258,11 +3427,14 @@ const emptySideFor = (p) => (isPdf(p)
 
 window.wcompare.onOpenFiles(async (paths) => {
   const overflow = [];
-  for (const p of paths || []) {
-    const side = emptySideFor(p);
-    if (side) await openByPath(side, p);
-    else overflow.push(p);
-  }
+  const unlock = lockSwitch();
+  try {
+    for (const p of paths || []) {
+      const side = emptySideFor(p);
+      if (side) await openByPath(side, p);
+      else overflow.push(p);
+    }
+  } finally { unlock(); }
   if (overflow.length) {
     await window.wcompare.openInNewWindow(overflow)
       .catch((e) => alert('새 창을 열 수 없습니다: ' + ipcMessage(e)));
@@ -3270,8 +3442,11 @@ window.wcompare.onOpenFiles(async (paths) => {
 });
 
 window.wcompare.onOpenPair(async ({ left, right, tabs } = {}) => {
-  if (left) await openByPath('left', left);
-  if (right) await openByPath('right', right);
+  const unlock = lockSwitch(); // 왼쪽이 끝나고 오른쪽을 시작하기 전에도 풀리지 않게 한 번에 잠근다
+  try {
+    if (left) await openByPath('left', left);
+    if (right) await openByPath('right', right);
+  } finally { unlock(); }
   // 지난 세션의 탭은 인자 없이 시작했을 때만 main이 보낸다. 직접 고른 파일이 있으면 그것이 우선한다.
   if (left || right || !tabs?.paths?.length) return;
   tabsUsed = true;
@@ -3334,9 +3509,8 @@ const controlActions = {
     setLayout('compare');
     return translatePdf(force, { strict: true, sourcePath: originalPdfPath() });
   },
-  explain: async ({ force, kind = 'web' }) => {
-    if (!['web', 'interpretation'].includes(kind)) throw new Error('지원하지 않는 설명 자료 종류입니다.');
-    setMode('pdf'); setLayout(kind === 'interpretation' ? 'interpret' : 'explain');
+  explain: async ({ force }) => { // 예전 kind(web·interpretation)는 모두 논문해석이다
+    setMode('pdf'); setLayout('interpret');
     await syncExplanationDoc();
     return explanationPanel.generate(force, { strict: true });
   },
@@ -3369,7 +3543,9 @@ window.wcompare.control.onRequest(async ({ id, action, params }) => {
   } catch (error) { window.wcompare.control.reply({ id, error: ipcMessage(error) }); }
 });
 window.wcompare.onTranslateProgress(progress => window.wcompare.control.progress({
-  operation: 'translate', done: progress.done, message: 'PDF 번역 중…',
+  // 단계만 온 알림에도 지금까지 끝난 수를 함께 보낸다(위의 화면용 처리가 먼저 반영한다).
+  operation: 'translate', done: translateProgress?.view().done || progress.done,
+  message: progress.stage === 'finishing' ? '번역 결과를 마무리하는 중…' : 'PDF 번역 중…',
 }));
 window.wcompare.explanation.onProgress(progress => window.wcompare.control.progress({
   operation: 'explain', message: progress.message,

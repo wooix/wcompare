@@ -99,6 +99,13 @@ function translationCandidates(input, translationsDir, tmpDir = os.tmpdir()) {
 // transpaper -v 는 페이지마다 "page N: translated K blocks, M overflowed"를 stdout에 찍는다.
 const PROGRESS_RE = /^page\s+\d+:/;
 const isProgressLine = (line) => PROGRESS_RE.test(line.trim());
+// 끝난 쪽의 번호. 진행률은 번호가 아니라 "서로 다른 쪽이 몇 개 끝났나"로 센다 — 같은 쪽이 두 번 찍히거나
+// 순서가 섞여도 맞다. 끝났다고 분명히 적힌 줄만 받는다: 시작·대기·재시도나 모르는 문구는 완료가 아니다.
+const FINISHED_RE = /^page\s+(\d+):\s*(?:translated\s+\d+\s+blocks?\b|translation failed\b.*\bkeeping original\b|skipped\b)/i;
+function finishedPage(line) {
+  const match = FINISHED_RE.exec(line.trim());
+  return match ? Number(match[1]) : null;
+}
 
 // 스트림을 줄 단위로 잘라 콜백. 마지막 조각은 다음 chunk와 이어 붙인다.
 function onLines(stream, cb) {
@@ -155,11 +162,16 @@ function translate(input, { onProgress, output, env = process.env, translateSett
     env: childEnv, detached: true, stdio: ['ignore', 'pipe', 'pipe'],
   });
 
-  let pages = 0;
+  const finished = new Set();
   let canceled = false;
   const errTail = [];
 
-  onLines(child.stdout, (line) => { if (isProgressLine(line)) { pages++; onProgress?.({ done: pages }); } });
+  onLines(child.stdout, (line) => {
+    const page = finishedPage(line);
+    if (page === null || finished.has(page)) return;
+    finished.add(page);
+    onProgress?.({ done: finished.size });
+  });
   onLines(child.stderr, (line) => { errTail.push(line); if (errTail.length > 40) errTail.shift(); });
 
   const promise = new Promise((resolve, reject) => {
@@ -167,7 +179,7 @@ function translate(input, { onProgress, output, env = process.env, translateSett
     child.on('close', (code) => {
       if (canceled) return reject(new Error('번역이 취소되었습니다.'));
       // 0=성공, 2=일부 페이지는 번역 실패해 원문 유지, 그 외=오류
-      if (code === 0 || code === 2) return resolve({ output: outPath, partial: code === 2, pages });
+      if (code === 0 || code === 2) return resolve({ output: outPath, partial: code === 2, pages: finished.size });
       reject(new Error(`transpaper 오류 (exit ${code})\n${errTail.join('\n').slice(-600)}`));
     });
   });
@@ -182,6 +194,6 @@ function translate(input, { onProgress, output, env = process.env, translateSett
 }
 
 module.exports = {
-  translate, resolveBin, resolveAgyBin, outputPathFor, translationCandidates, isProgressLine, pathDirs, envWithPath,
+  translate, resolveBin, resolveAgyBin, outputPathFor, translationCandidates, isProgressLine, finishedPage, pathDirs, envWithPath,
   buildTranslateArgs, parseModelList, MODEL_NAME_RE, NOT_FOUND_HINT,
 };

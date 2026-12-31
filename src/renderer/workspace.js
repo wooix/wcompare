@@ -865,6 +865,33 @@ export function createWorkspace({ host, toggle, pathField, chooseButton, openFil
     }
   }
 
+  // 밖에서 끌어다 놓은 PDF들을 target 폴더의 프로젝트로 등록한다. 저장 위치·선택·열린 문서는 바꾸지 않는다.
+  async function registerDropped(files, target = dest) {
+    const list = Array.from(files || []);
+    if (!list.length) return;
+    // 사이드바가 접혀 있으면 상태 줄이 보이지 않는다 — 결과는 알림창으로.
+    const report = (text, error) => {
+      if (isOpen) say(text, { error });
+      else window.alert(text);
+    };
+    if (!info?.ok) info = await ipc.info();
+    if (!info?.ok) { report(info?.error || '작업 폴더를 읽을 수 없습니다.', true); return; }
+    if (isOpen) say(`PDF ${list.length}개를 등록하는 중…`, { sticky: true });
+    try {
+      const { added, reused, failed } = await ipc.registerDropped(target, list);
+      if (isOpen) {
+        if (target) await expandTo(target, { reload: true });
+        else await load('');
+      }
+      const parts = [`PDF ${added.length}개를 등록했습니다.`];
+      if (reused.length) parts.push(`${reused.length}개는 이미 있는 프로젝트를 사용합니다.`);
+      if (failed.length) parts.push(`${failed.length}개 실패 — ${failed.map(item => `${item.name}: ${item.reason}`).join(' / ')}`);
+      report(parts.join(' '), failed.length > 0);
+    } catch (error) {
+      report(reason(error), true);
+    }
+  }
+
   async function reveal() {
     try { await ipc.reveal(cursor); }
     catch (error) { say(reason(error), { error: true }); }
@@ -1378,7 +1405,8 @@ export function createWorkspace({ host, toggle, pathField, chooseButton, openFil
     run();
   });
 
-  // ----- 끌어서 놓기(사이드바 안의 항목만 — 밖에서 끌어온 파일은 건드리지 않는다) -----
+  // ----- 끌어서 놓기(사이드바 안의 항목은 이동·복사, 밖에서 끌어온 파일은 프로젝트로 등록) -----
+  const externalFiles = event => !drag && [...(event.dataTransfer?.types || [])].includes('Files');
   const wantsCopy = event => event.altKey || (!IS_MAC && event.ctrlKey);
 
   // 포인터 아래의 대상 폴더: 폴더 줄 = 그 폴더, 파일 줄 = 그 파일의 폴더, 빈 곳·제목 = 맨 위 폴더. null = 놓을 수 없는 곳.
@@ -1456,6 +1484,15 @@ export function createWorkspace({ host, toggle, pathField, chooseButton, openFil
   });
 
   function onDragOver(event) {
+    if (externalFiles(event)) {
+      // PDF 영역의 좌우 열기 처리기(#pdfview)까지 올라가지 않게 여기서 끝낸다.
+      event.preventDefault();
+      event.stopPropagation();
+      const target = info?.ok ? dropDir(event) : null;
+      event.dataTransfer.dropEffect = target === null ? 'none' : 'copy';
+      markDrop(target);
+      return;
+    }
     if (!drag) return;
     event.stopPropagation();
     const target = dropDir(event);
@@ -1481,13 +1518,21 @@ export function createWorkspace({ host, toggle, pathField, chooseButton, openFil
   host.addEventListener('dragenter', onDragOver);
   host.addEventListener('dragover', onDragOver);
   host.addEventListener('dragleave', (event) => {
-    if (!drag) return;
+    if (!drag && !externalFiles(event)) return;
     event.stopPropagation();
     if (event.relatedTarget instanceof Node && host.contains(event.relatedTarget)) return;
     hoverExpand(null);
     markDrop(null);
   });
   host.addEventListener('drop', (event) => {
+    if (externalFiles(event)) {
+      event.preventDefault();
+      event.stopPropagation();
+      const target = dropDir(event);
+      markDrop(null);
+      if (target !== null) registerDropped([...event.dataTransfer.files], target);
+      return;
+    }
     if (!drag) return;
     event.preventDefault();
     event.stopPropagation();
@@ -1580,6 +1625,7 @@ export function createWorkspace({ host, toggle, pathField, chooseButton, openFil
     refresh: () => (isOpen ? refresh().then(() => {}) : Promise.resolve()),
     syncNow,
     chooseDir: pickDir,
+    registerDropped,
     selectProject,
   };
 }

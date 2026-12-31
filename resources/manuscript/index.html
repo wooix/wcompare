@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#202d4c">
-  <title>본문 해석</title>
+  <title>논문해석</title>
   <link rel="stylesheet" href="fonts.css">
   <link rel="stylesheet" href="manuscript.css">
   <script src="reading-core.js" defer></script>
@@ -13,8 +13,8 @@
 </head>
 <body>
   <header class="folio-bar">
-    <strong>본문 해석</strong>
-    <button type="button" id="outline-button" aria-haspopup="dialog">목차 <span aria-hidden="true">⌄</span></button>
+    <strong>논문해석</strong>
+    <button type="button" id="outline-button" aria-controls="sidebar" aria-expanded="false">목차</button>
     <span id="current-location-label"></span>
     <div class="font-controls" role="group" aria-label="글자 크기">
       <button type="button" id="font-down" aria-label="글자 작게" title="글자 작게">−</button>
@@ -23,11 +23,13 @@
     </div>
     <button type="button" id="tools-button" aria-haspopup="dialog">읽기 도구</button>
   </header>
+  <aside id="sidebar" class="sidebar" aria-label="논문 목차">
+    <div class="tree-controls"><span>논문 목차</span><button type="button" id="toc-expand">펼치기</button><button type="button" id="toc-collapse">접기</button><button type="button" id="toc-locate" title="읽는 위치를 목차에서 찾기">현재 위치</button></div>
+    <nav id="toc" aria-label="장과 절"></nav>
+    <div class="sidebar-bottom"><span id="read-count"></span><div class="progress-track"><div id="book-progress"></div></div></div>
+  </aside>
+  <div id="toc-scrim" hidden></div>
   <main id="reader" aria-busy="true"><p>본문을 여는 중…</p></main>
-  <dialog id="outline" aria-labelledby="outline-title">
-    <header><h2 id="outline-title">논문 목차</h2><button data-close>닫기</button></header>
-    <nav id="toc" aria-label="논문 목차"></nav>
-  </dialog>
   <dialog id="tools" aria-labelledby="tools-title">
     <header><h2 id="tools-title">읽기 도구</h2><button data-close>닫기</button></header>
     <label class="find-label" for="find-text">본문·영어 원문 검색</label>

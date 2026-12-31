@@ -65,6 +65,10 @@ async function copyStatic() {
   await cp('node_modules/katex/dist/katex.min.js', out('renderer/katex.min.js'));
   await cp('node_modules/katex/dist/katex.min.css', out('renderer/katex.min.css'));
   await cp('node_modules/katex/dist/fonts', out('renderer/fonts'), { recursive: true });
+  // 논문 배우기 패널의 본문(고딕)과 제목(명조) 글꼴. index.html의 @font-face가 같은 폴더에서 읽는다.
+  for (const font of ['NotoSansKR.woff2', 'NotoSerifKR.woff2']) {
+    await cp(`resources/paper-helper/assets/site/fonts/${font}`, out(`renderer/fonts/${font}`));
+  }
   console.log('[esbuild] copied index.html + pdf_viewer.css + images + mermaid.min.js + katex');
 }
 

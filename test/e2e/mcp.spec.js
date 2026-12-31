@@ -17,14 +17,14 @@ test('MCP opens arXiv, executes app pipelines, displays outputs and reports canc
   const bin = path.join(s.dir, 'ai');
   fs.writeFileSync(bin, `#!${process.execPath}
 const fs = require('fs');let prompt='';process.stdin.on('data',d=>prompt+=d);process.stdin.on('end',()=>{
-  fs.appendFileSync(process.env.EXPLANATION_LOG,'call\\n');
   if(process.env.MCP_TEST_MODE==='hang'){setInterval(()=>{},1000);return;}
   if(process.env.MCP_TEST_MODE==='error'){process.stderr.write('engine failed');process.exitCode=1;return;}
-  if(prompt.includes('translated.pdf')){fs.copyFileSync(process.env.MCP_TRANSLATED,'translated.pdf');return;}
-  if(prompt.includes('paper-helper/SKILL.md')){const p=JSON.parse(fs.readFileSync(process.env.EXPLANATION_FIXTURE));fs.writeFileSync('paper.json',JSON.stringify(p));fs.writeFileSync('source-inventory.json',JSON.stringify(p.sourceInventory));return;}
+  // 번역과 해설은 공용 fixture의 실행 파일이 맡고 기록한다.
+  if(prompt.includes('translated.pdf')||prompt.includes('translation-units.json')){
+    process.exitCode=require('child_process').spawnSync(process.env.MCP_FIXTURE_CODEX,process.argv.slice(2),{input:prompt}).status;return;}
   process.stdout.write('검증 요약입니다.');
 });`, { mode: 0o755 });
-  const env = { ...s.env, WCOMPARE_CODEX: bin, WCOMPARE_CONTROL_SOCKET: socket, MCP_TRANSLATED: s.translated };
+  const env = { ...s.env, WCOMPARE_CODEX: bin, WCOMPARE_CONTROL_SOCKET: socket, MCP_FIXTURE_CODEX: s.env.WCOMPARE_CODEX };
   const executablePath = process.env.WCOMPARE_APP_EXECUTABLE;
   if (executablePath) delete env.WCOMPARE_NODE;
   const app = await electron.launch({ executablePath,
@@ -53,7 +53,9 @@ const fs = require('fs');let prompt='';process.stdin.on('data',d=>prompt+=d);pro
     const win = app.windows().find(win => win !== app.windows()[0]);
     await call('set_view', { window_id: id, layout: 'explain' });
     await expect(win.locator('.explanation-generate')).toBeEnabled();
-    expect(fs.existsSync(s.log)).toBe(false);
+    await expect(win.locator('#btn-layout-interpret')).toHaveClass(/\bon\b/); // 예전 이름은 논문해석을 연다
+    expect(s.calls()).toHaveLength(0);
+    expect(s.translations()).toHaveLength(0);
     const explained = await call('explain', { window_id: id });
     const explanation = await call('wait_job', { job_id: explained.id, seconds: 20 });
     expect(explanation.status).toBe('succeeded');
@@ -66,6 +68,9 @@ const fs = require('fs');let prompt='';process.stdin.on('data',d=>prompt+=d);pro
     const translation = await call('wait_job', { job_id: translated.id, seconds: 20 });
     expect(translation.status).toBe('succeeded');
     expect(translation.result.output).toMatch(/\.ko\.pdf$/);
+    // 해석이 먼저 만든 번역본을 그대로 쓴다. 번역도 해설도 한 번뿐이다.
+    expect(s.translations()).toHaveLength(1);
+    expect(s.calls()).toHaveLength(1);
     const summary = await call('summarize', { window_id: id, kinds: ['overview'] });
     expect((await call('wait_job', { job_id: summary.id, seconds: 20 })).status).toBe('succeeded');
     await expect(win.locator('.pdf-summary')).toBeVisible();

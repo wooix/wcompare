@@ -48,14 +48,14 @@ def copied_objects(page, original):
     ]
 
 
-def unchanged_pixels(page, candidates):
+def unchanged_pixels(page, candidates, budget=80):
     def render():
         with closing(page.render(scale=2)) as bitmap:
             return bytes(bitmap.buffer)
 
     original = render()
     hidden = []
-    remaining = 80
+    remaining = budget
 
     def compare(batch):
         nonlocal remaining

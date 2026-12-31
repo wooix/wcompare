@@ -134,8 +134,9 @@ test('reading position, Done and video URL persist per project without saving', 
 
   try {
     await start('one');
-    // 동영상 버튼은 대조 바로 다음에 있다.
-    expect(await win.evaluate(() => document.getElementById('btn-layout-compare').nextElementSibling?.id)).toBe('btn-video');
+    // 동영상 버튼은 보기 버튼들(마지막은 논문해석) 다음에 있다.
+    expect(await win.evaluate(() => [...document.querySelectorAll('[id^="btn-layout-"], #btn-video')].slice(-2).map(button => button.id)))
+      .toEqual(['btn-layout-interpret', 'btn-video']);
 
     // 열기 전에는 둘 다 예전 형식 그대로이고, 연 프로젝트만 프로젝트 폴더로 바뀐다. 트리에는 여전히 한 줄이다.
     expect([kind('alpha'), kind('beta')]).toEqual(['file', 'file']);

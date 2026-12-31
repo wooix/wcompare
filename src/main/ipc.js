@@ -25,9 +25,13 @@ const recentFiles = require('./recentFiles.js');
 const openFiles = require('./openFiles.js');
 const settings = require('./settings.js');
 const { createTranslationJobs } = require('./translationJobs.js');
+const { createSharedTranslations } = require('./sharedTranslation');
+const translationUnits = require('./translationUnits');
+const { createTranslationProgress, preparationText } = require('../shared/translationProgress');
 const { getPdfHandler, setPdfHandler } = require('./defaultApp.js');
 const paperExplanation = require('./paperExplanation');
 const explanationPrompts = require('./explanationPrompts');
+const learningStore = require('./learningStore');
 const paperProjects = require('./paperProjects');
 const pdfLinks = require('./pdfTranslationLinks');
 const localModel = require('./localModel');
@@ -40,6 +44,7 @@ const { documentType, viewExtensions } = require('../shared/documentTypes.js');
 const openTranslations = new Map();
 const sentenceSync = require('./sentenceSync');
 const { exposeReader } = require('./explanationProtocol');
+const browserReader = require('./browserReader');
 const explanationJobs = new Map();
 const windowPapers = new Map();
 const windowPdfPaths = new Map();
@@ -58,6 +63,8 @@ const jobs = createTranslationJobs();
 // 요약 job도 같은 레지스트리를 쓴다. 창을 닫거나 앱을 끝낼 때 자식 프로세스(agy/claude)를
 // 남기지 않으려면 번역과 똑같이 창별로 추적해야 하기 때문 — 아래 cancel* 함수에서 함께 정리한다.
 const summaryJobs = createTranslationJobs();
+// 실제 번역 작업은 출력 경로마다 하나다. 위의 jobs는 "이 창이 기다리는 번역 요청"만 기록한다.
+const translations = createSharedTranslations();
 const memoJobs = createTranslationJobs(); // 메모 번역 — 창당 1개, 취소 가능
 
 // 논문 자료는 작업 폴더의 stash/<해시>에 있고, storageDir는 이 기기의 로컬 캐시로만 넘긴다.
@@ -366,7 +373,7 @@ function registerIpc({ createWindow, tabSessions } = {}) {
   ipcMain.handle('project:open', e => project.open(winOf(e), importProjectArchive));
   ipcMain.handle('project:open-recent', (e, id) => project.openRecent(winOf(e), id));
   function checkArchiveJobs() {
-    if (explanationJobs.size || BrowserWindow.getAllWindows().some(({ webContents }) =>
+    if (explanationJobs.size || translations.size || BrowserWindow.getAllWindows().some(({ webContents }) =>
       jobs.has(webContents.id) || summaryJobs.has(webContents.id))) {
       throw new Error('논문 번역·요약·설명이 끝난 뒤 프로젝트 묶음을 처리해 주세요.');
     }
@@ -625,11 +632,9 @@ function registerIpc({ createWindow, tabSessions } = {}) {
       }
     }
     if (patch.explanationPrompts && typeof patch.explanationPrompts === 'object' && !Array.isArray(patch.explanationPrompts)) {
-      next.explanationPrompts = {};
-      for (const kind of explanationPrompts.KINDS) {
-        if (typeof patch.explanationPrompts[kind] === 'string') {
-          next.explanationPrompts[kind] = patch.explanationPrompts[kind].slice(0, explanationPrompts.MAX_PROMPT_CHARS);
-        }
+      const { interpretation } = patch.explanationPrompts; // 예전 웹 설명 지시는 저장된 값을 건드리지 않는다
+      if (typeof interpretation === 'string') {
+        next.explanationPrompts = { interpretation: interpretation.slice(0, explanationPrompts.MAX_PROMPT_CHARS) };
       }
     }
     const saved = settings.set(next);
@@ -642,7 +647,7 @@ function registerIpc({ createWindow, tabSessions } = {}) {
     if (res.canceled || !res.filePaths[0]) return null;
     const active = BrowserWindow.getAllWindows().some(window =>
       jobs.has(window.webContents.id) || summaryJobs.has(window.webContents.id) || memoJobs.has(window.webContents.id));
-    if (active || explanationJobs.size) throw new Error('진행 중인 작업이 끝난 뒤 저장 위치를 변경해 주세요.');
+    if (active || explanationJobs.size || translations.size) throw new Error('진행 중인 작업이 끝난 뒤 저장 위치를 변경해 주세요.');
     if (workspace.overlaps(res.filePaths[0], settings.get().workspaceDir)) {
       throw new Error('보관 폴더는 작업 폴더와 겹칠 수 없습니다. 다른 폴더를 선택해 주세요.');
     }
@@ -793,6 +798,16 @@ function registerIpc({ createWindow, tabSessions } = {}) {
       sources = res.filePaths;
     }
     return workspace.importPdfs(root, rel, sources);
+  });
+  // 끌어다 놓은 PDF 등록. 경로는 preload가 실제 드롭된 File에서만 얻는다. 열린 문서·창의 포커스는 건드리지 않는다.
+  ipcMain.handle('workspace:register-dropped', (_e, rel, sources) => {
+    const root = workspaceRoot();
+    // 처음 보는 PDF는 열 때처럼 공용 stash에 사본을 남기지 않고 임시 자료로 프로젝트 폴더를 만든다.
+    return require('./workspaceRegister').registerPdfs(root, rel, sources, (source, use) => {
+      const staged = stagedPaper(source);
+      try { return use(staged?.paper || paperFor(source)); }
+      finally { discardStaged(staged?.base); }
+    });
   });
   // 트리에서 클릭한 항목 열기. 사용자가 고른 작업 폴더 안의 항목을 직접 클릭한 것이므로
   // dialog로 고른 파일과 같은 자격으로 허용목록에 올린다. 실제 읽기는 기존 file:read/readBytes가 한다.
@@ -1219,56 +1234,55 @@ function registerIpc({ createWindow, tabSessions } = {}) {
     return { ...res, path: p };
   });
 
-  ipcMain.handle('pdf:translate', async (e, { path: rawPath, force } = {}) => {
-    const wc = e.sender;
-    const wcId = wc.id;
-    const p = openedPdf(rawPath);
-    if (!p) throw new Error('translate denied: 이 세션에서 연 PDF가 아닙니다');
-    if (jobs.has(wcId)) throw new Error('이 창에서 이미 번역이 진행 중입니다');
-
-    const s = settings.get();
-    const paper = paperFor(p);
+  // 논문의 한국어 번역본을 마련한다. 대조와 논문 해석이 이 함수 하나를 쓴다.
+  //  - 저장된 번역본이 있으면 지금 설정된 엔진과 관계없이 그것을 쓴다. 다시 만드는 길은 force뿐이다.
+  //  - 같은 번역이 이미 진행 중이면(다른 창·다른 기능 포함) 새로 시작하지 않고 합류한다.
+  async function translatePaper(paper, { force = false, signal, onProgress } = {}) {
     const output = paper.translation;
     // 원본 형식(PowerPoint 등)이 있는 논문은 그 형식 그대로 번역하고, 화면에는 번역본에서 만든 PDF를 보여 준다.
     // 번역은 documentFormats가 맡는다(엔진 설정은 로컬 모델을 포함해 그대로 넘긴다) — 로컬 PDF 파이프라인은 PDF 전용이다.
     const native = nativeFormat(paper);
-    const local = !native && localModel.isPdfEngine(s.translate.engine);
-    const previous = local && pdfLinks.readJson(path.join(paper.aiDir, 'translation.json'));
-    // 원본 형식의 번역은 PDF와 편집 가능한 번역본(.ko.pptx)이 둘 다 있어야 다시 쓴다.
-    const reusable = native ? isPlainFile(native.translation)
-      : (!local || previous?.engine === s.translate.engine && previous.model === localModel.configuredModel(s.translate.engine)
-        && previous.pipelineVersion === LOCAL_PDF_PIPELINE && previous.outputHash === readBytes(output).sha256);
-    if (!force && fs.existsSync(output) && reusable) {
-      return { output: allowPath(output), existed: true };
+    if (!translations.active(output)) {
+      // 원본 형식의 번역은 PDF와 편집 가능한 번역본(.ko.pptx)이 둘 다 있어야 다시 쓴다.
+      if (!force && isPlainFile(output) && (!native || isPlainFile(native.translation))) {
+        return { output: allowPath(output), existed: true };
+      }
+      // 원본 형식 문서의 미리보기인데 그 원본 정보가 없으면 미리보기 PDF만 번역하게 된다 — 조용히 그러지 않고 알린다.
+      if (!native && documentFormats.isPreview(paper.source)) {
+        throw new Error('원본 문서 정보를 찾을 수 없어 번역할 수 없습니다. 원본 파일(.pptx 등)을 다시 열어 주세요.');
+      }
     }
-    // 원본 형식 문서의 미리보기인데 그 원본 정보가 없으면 미리보기 PDF만 번역하게 된다 — 조용히 그러지 않고 알린다.
-    if (!native && documentFormats.isPreview(paper.source)) {
-      throw new Error('원본 문서 정보를 찾을 수 없어 번역할 수 없습니다. 원본 파일(.pptx 등)을 다시 열어 주세요.');
-    }
-    // 같은 출력 경로를 다른 창이 이미 쓰고 있으면 거부 — 같은 파일을 두 창에서 동시에 덮어쓰는 것을 막는다.
-    if (jobs.outputInUse(output)) throw new Error('같은 파일을 다른 창에서 번역 중입니다');
+    const result = await translations.request(output, job => runTranslation(paper, native, job), { signal, onProgress });
+    return { ...result, output: allowPath(output), existed: false };
+  }
 
+  async function runTranslation(paper, native, { signal, onProgress }) {
+    const s = settings.get();
+    const output = paper.translation;
+    const local = !native && localModel.isPdfEngine(s.translate.engine);
     fs.mkdirSync(path.dirname(output), { recursive: true });
     const staging = path.join(path.dirname(output), `.${randomUUID()}.ko.pdf`);
+    const progress = onProgress;
     const options = {
-      onProgress: (d) => { if (!wc.isDestroyed()) wc.send('pdf:translate:progress', d); },
+      onProgress: progress,
       output: staging,
       translateSettings: s.translate,
     };
     // nativeJob: { promise, cancel, commit, cleanup }. 번역한 원본 형식 파일과 번역 PDF는 commit(output)이 제자리에 올린다.
     const nativeJob = native ? documentFormats.startTranslation(paper, options) : null;
     const job = nativeJob || translate(paper.source, options);
-    const controller = new AbortController();
-    const tracked = { cancel() { controller.abort(); job.cancel(); } };
-    jobs.add(wcId, output, tracked);
+    const cancel = () => job.cancel();
+    if (signal.aborted) cancel();
+    else signal.addEventListener('abort', cancel, { once: true });
     const release = holdPaper(paper);
     try {
       const { linkHints, sentencePairs, typography, ...res } = await job.promise;
+      progress({ stage: 'finishing' }); // 남은 것은 링크·서식 보정과 저장이다
       // 링크 보정은 원문 PDF 위에 덧쓴 번역 PDF에만 한다.
       const report = nativeJob ? null
-        : await pdfLinks.repairFile(paper, res.output, { hints: linkHints, typography, signal: controller.signal });
-      controller.signal.throwIfAborted();
-      if (local && fs.existsSync(output)) {
+        : await pdfLinks.repairFile(paper, res.output, { hints: linkHints, typography, signal });
+      signal.throwIfAborted();
+      if (!nativeJob && fs.existsSync(output)) { // 강제로 다시 만들 때 이전 번역본을 남긴다
         const history = path.join(paper.aiDir, 'translation-history', readBytes(output).sha256 + '.pdf');
         fs.mkdirSync(path.dirname(history), { recursive: true });
         if (!fs.existsSync(history)) fs.copyFileSync(output, history, fs.constants.COPYFILE_EXCL);
@@ -1277,26 +1291,44 @@ function registerIpc({ createWindow, tabSessions } = {}) {
       if (nativeJob) nativeJob.commit(output);
       else fs.renameSync(res.output, output);
       pdfLinks.saveReport(paper, report);
+      const outputHash = report?.outputHash || readBytes(output).sha256;
       if (typography?.length) pdfLinks.writeJson(path.join(paper.aiDir, 'translation-typography.json'),
-        { sourceHash: paper.data.sourceHash, outputHash: report?.outputHash || readBytes(output).sha256, pairs: typography });
+        { sourceHash: paper.data.sourceHash, outputHash, pairs: typography });
       if (sentencePairs?.length) pdfLinks.writeJson(path.join(paper.aiDir, 'sentence-pairs.json'),
-        { sourceHash: paper.data.sourceHash, outputHash: report?.outputHash || readBytes(output).sha256, pairs: sentencePairs });
+        { sourceHash: paper.data.sourceHash, outputHash, pairs: sentencePairs });
       paperProjects.translationSaved(paper, {
-        ...s.translate, partial: res.partial,
+        ...s.translate, partial: res.partial, outputHash,
         ...(native && { format: native.type }),
-        ...(local && { model: res.model, pipelineVersion: LOCAL_PDF_PIPELINE, outputHash: report?.outputHash || readBytes(output).sha256,
+        ...(local && { model: res.model, pipelineVersion: LOCAL_PDF_PIPELINE,
           translatedBlocks: res.translatedBlocks, untranslatedBlocks: res.untranslatedBlocks }),
       });
-      const out = normalize(output);
-      allowed.add(out);
-      openedPdfs.add(out);
-      return { ...res, output: out, existed: false };
+      return res;
     } finally {
+      signal.removeEventListener('abort', cancel);
       release();
-      if (jobs.get(wcId)?.job === tracked) jobs.remove(wcId);
       fs.rmSync(staging, { force: true });
       try { await nativeJob?.cleanup(); }
       catch (error) { console.warn('번역 임시 자료를 정리하지 못했습니다:', error.message); }
+    }
+  }
+
+  ipcMain.handle('pdf:translate', async (e, { path: rawPath, force } = {}) => {
+    const wc = e.sender;
+    const wcId = wc.id;
+    const p = openedPdf(rawPath);
+    if (!p) throw new Error('translate denied: 이 세션에서 연 PDF가 아닙니다');
+    if (jobs.has(wcId)) throw new Error('이 창에서 이미 번역이 진행 중입니다');
+    const paper = paperFor(p);
+    const controller = new AbortController();
+    const tracked = { cancel: () => controller.abort() };
+    jobs.add(wcId, paper.translation, tracked);
+    // 취소했거나 끝난 작업이 뒤늦게 보낸 진행이 다음 번역에 섞이지 않게 막는다.
+    let reporting = true;
+    const onProgress = (d) => { if (reporting && !controller.signal.aborted && !wc.isDestroyed()) wc.send('pdf:translate:progress', d); };
+    try { return await translatePaper(paper, { force: force === true, signal: controller.signal, onProgress }); }
+    finally {
+      reporting = false;
+      if (jobs.get(wcId)?.job === tracked) jobs.remove(wcId);
     }
   });
 
@@ -1335,7 +1367,7 @@ function registerIpc({ createWindow, tabSessions } = {}) {
     // 원본 형식 번역의 job은 PDF 출력 경로(paper.translation)로 등록되므로 그 경로로 확인한다.
     const pending = [...targets, ...(companions.length ? [paperFor(p).translation] : [])];
     const assertIdle = () => {
-      if (pending.some((t) => jobs.outputInUse(t))) throw new Error('번역이 진행 중인 파일은 삭제할 수 없습니다');
+      if (pending.some((t) => translations.active(t)) || (translations.active(paperFor(p).translation))) throw new Error('번역이 진행 중인 파일은 삭제할 수 없습니다');
     };
     assertIdle();
 
@@ -1480,9 +1512,18 @@ function registerIpc({ createWindow, tabSessions } = {}) {
     const result = await paperExplanation.loadForDisplay(dir, id);
     if (!result) return null;
     if (result.siteName) paperProjects.explanationSaved(paper, result);
-    return exposeReader(result, paper.source, paper.data.portableImported === true);
+    return { ...exposeReader(result, paper.source, paper.data.portableImported === true),
+      stale: id.kind === 'interpretation' && translationUnits.isStale(paper, result) };
   }
-  ipcMain.handle('explanation:load', (_e, rawPath, kind = 'web') => {
+  // 이 논문에 예전 웹 설명이 저장되어 있는가. 자료를 바꾸거나 열지 않는다.
+  ipcMain.handle('explanation:has-legacy', (_e, rawPath) => {
+    const p = openedPdf(rawPath);
+    if (!p) return false;
+    const paper = paperFor(p);
+    return !!paperExplanation.load(paper.explanationDir, paperExplanation.identity(paper.source, undefined, 'web'));
+  });
+  // kind 'web'은 저장된 예전 웹 설명을 읽을 때만 쓴다.
+  ipcMain.handle('explanation:load', (_e, rawPath, kind = 'interpretation') => {
     explanationPrompts.validateKind(kind);
     const p = openedPdf(rawPath);
     if (!p) throw new Error('이 세션에서 연 PDF가 아닙니다.');
@@ -1490,17 +1531,19 @@ function registerIpc({ createWindow, tabSessions } = {}) {
     const id = paperExplanation.identity(paper.source, undefined, kind);
     return loadReader(paper, kind === 'web' ? paper.explanationDir : paper.interpretationDir, id);
   });
-  ipcMain.handle('explanation:generate', async (event, { path: rawPath, kind = 'web', force = false, sourcePages, sourceOutline } = {}) => {
-    explanationPrompts.validateKind(kind);
+  // 번역본을 먼저 마련하고(있으면 그대로, 진행 중이면 기다려서) 그 본문에 해설만 덧붙인다.
+  // 새로 만드는 자료는 논문 해석뿐이다. 예전 명령이 kind 'web'을 보내도 논문 해석을 만든다.
+  ipcMain.handle('explanation:generate', async (event, { path: rawPath, force = false, sourcePages, sourceOutline } = {}) => {
+    const kind = 'interpretation';
     const p = openedPdf(rawPath);
     if (!p) throw new Error('이 세션에서 연 PDF가 아닙니다.');
     const wcId = event.sender.id;
     const paper = paperFor(p);
     const id = paperExplanation.identity(paper.source, undefined, kind);
-    const dir = kind === 'web' ? paper.explanationDir : paper.interpretationDir;
+    const dir = paper.interpretationDir;
     if (!force) {
       const cached = await loadReader(paper, dir, id);
-      if (cached) return cached;
+      if (cached && !cached.stale) return cached;
     }
     if (explanationJobs.has(wcId)) throw new Error('이 창에서 설명을 생성하고 있습니다.');
     // 같은 원문이라도 프로젝트 폴더가 다르면 다른 자료다.
@@ -1508,24 +1551,111 @@ function registerIpc({ createWindow, tabSessions } = {}) {
     for (const entry of explanationJobs.values()) {
       if (entry.key === jobKey) throw new Error('다른 창에서 이 논문의 설명을 생성하고 있습니다. 완료 후 다시 열어 주세요.');
     }
-    const settingsValue = settings.get();
-    const job = paperExplanation.generate(paper.source, { dir, id, kind, sourcePages, sourceOutline,
-      instructions: settingsValue.explanationPrompts[kind], translateSettings: settings.nonPdfTranslate(settingsValue.translate),
-      onProgress: progress => {
-        if (!event.sender.isDestroyed()) event.sender.send('explanation:progress', { path: p, kind, ...progress });
-      },
-    });
+    const controller = new AbortController();
+    const { signal } = controller;
+    let writing = null;
+    const job = { cancel() { controller.abort(); writing?.cancel(); } };
     explanationJobs.set(wcId, { key: jobKey, job });
     const release = holdPaper(paper);
+    const report = progress => {
+      if (!signal.aborted && !event.sender.isDestroyed()) event.sender.send('explanation:progress', { path: p, kind, ...progress });
+    };
+    const checkCancelled = () => { if (signal.aborted) throw new Error('설명 생성이 취소되었습니다.'); };
     try {
-      const result = await job.promise;
+      report({ stage: 'translate', message: '한국어 번역본을 준비하는 중…' });
+      // 원본 형식(PowerPoint)의 번역은 쪽이 아니라 문단을 센다. 전체 수는 번역 작업이 알려 준다.
+      const native = nativeFormat(paper);
+      const counter = createTranslationProgress({ total: !native && Array.isArray(sourcePages) ? sourcePages.length : 0 });
+      const showTranslation = () => report({ stage: 'translate', message: preparationText(counter.view(), native ? '문단' : '페이지') });
+      const ticking = setInterval(showTranslation, 1000); // 보고가 없는 동안에도 남은 시간을 갱신한다
+      try {
+        await translatePaper(paper, { signal, onProgress: detail => { counter.update(detail); showTranslation(); } });
+      } catch (error) {
+        checkCancelled();
+        throw new Error(`번역본을 만들지 못해 논문 해석을 시작하지 않았습니다. ${error.message}`);
+      } finally { clearInterval(ticking); }
+      checkCancelled();
+      // 저장된 번역본의 링크 보정은 파일 해시를 바꾼다. 해석이 기록할 해시가 정해지도록 먼저 끝낸다.
+      if (!nativeFormat(paper)) {
+        try { await pdfLinks.ensureStoredLinks(paper); }
+        catch (error) { console.warn('번역 링크 보정 실패:', error.message); }
+      }
+      checkCancelled();
+      report({ stage: 'extract', message: '번역본에서 본문을 읽는 중…' });
+      const extracted = await translationUnits.ensure(paper, { signal });
+      checkCancelled();
+      const settingsValue = settings.get();
+      writing = paperExplanation.generate(paper.source, { dir, id, sourcePages, sourceOutline,
+        translation: { path: paper.translation, hash: extracted.outputHash, units: extracted.units },
+        instructions: settingsValue.explanationPrompts[kind], translateSettings: settings.nonPdfTranslate(settingsValue.translate),
+        onProgress: report });
+      const result = await writing.promise;
       paperProjects.explanationSaved(paper, result);
-      return exposeReader(result, paper.source, paper.data.portableImported === true);
+      return { ...exposeReader(result, paper.source, paper.data.portableImported === true), stale: false };
     }
     finally { release(); explanationJobs.delete(wcId); }
   });
   ipcMain.handle('explanation:cancel', event => {
     explanationJobs.get(event.sender.id)?.job.cancel();
+  });
+
+  // 저장된 HTML 자료를 기본 웹 브라우저로 연다. 렌더러는 이 세션에서 연 PDF·종류와 화면에 보이는 자료의
+  // 저장 시각만 보낸다. 열 파일과 주소는 여기서 정하고, 그 자료가 지금 저장된 것과 다르면 열지 않는다.
+  // 테스트(WCOMPARE_BROWSER_FAKE): 브라우저를 띄우지 않고 주소만 기록한다. 'error'면 열기 실패를 흉내 낸다.
+  const openInBrowser = async url => {
+    const fake = process.env.WCOMPARE_BROWSER_FAKE;
+    if (!fake) {
+      return browserReader.openUrl(url, { browserFor: scheme => app.getApplicationInfoForProtocol(scheme),
+        openExternal: address => shell.openExternal(address) });
+    }
+    if (fake === 'error') throw new Error('기본 웹 브라우저를 열지 못했습니다. 다시 시도해 주세요.');
+    (global.__wcBrowserUrls ||= []).push(url);
+  };
+  const browserOpening = new Map(); // 자료 → 진행 중인 열기. 겹친 요청은 한 번만 연다.
+  ipcMain.handle('explanation:open-browser', (_e, rawPath, kind, savedAt) => {
+    explanationPrompts.validateKind(kind);
+    const p = openedPdf(rawPath);
+    if (!p) throw new Error('이 세션에서 연 PDF가 아닙니다.');
+    const paper = paperFor(p);
+    const id = paperExplanation.identity(paper.source, undefined, kind);
+    const result = paperExplanation.load(kind === 'web' ? paper.explanationDir : paper.interpretationDir, id);
+    if (!result) throw new Error('저장된 자료가 없거나 내용이 바뀌어 열 수 없습니다.');
+    if (typeof savedAt !== 'string' || savedAt !== result.savedAt) {
+      throw new Error('화면의 자료가 지금 저장된 자료와 다릅니다. 논문을 다시 연 뒤 시도해 주세요.');
+    }
+    const name = browserReader.folderName(paper.root, id.key);
+    if (!browserOpening.has(name)) {
+      browserOpening.set(name, (async () => {
+        const html = browserReader.render(result, kind, paper.source);
+        await openInBrowser(browserReader.publish(html, path.join(app.getPath('userData'), 'browser-readers'), name));
+        return { ok: true };
+      })().finally(() => browserOpening.delete(name)));
+    }
+    return browserOpening.get(name);
+  });
+
+  // 한눈에. 고정 자료만 쓰므로 모델 호출도 외부 요청도 없다. 렌더러는 이 세션에서 연 PDF 경로만 보내고,
+  // 자료와 원문의 위치는 그 PDF가 속한 논문에서 정한다. 논문은 원문 내용의 해시로만 알아본다.
+  function learningPaper(rawPath) {
+    const p = openedPdf(rawPath);
+    if (!p) throw new Error('이 세션에서 연 PDF가 아닙니다.');
+    return paperFor(p);
+  }
+  function saveLearningState(rawPath, state) {
+    const paper = learningPaper(rawPath);
+    learningStore.saveState(paper.root, paper.data.sourceHash, state);
+  }
+  ipcMain.handle('learning:load', (_e, rawPath) => {
+    const paper = learningPaper(rawPath);
+    const { sourceHash } = paper.data;
+    const saved = learningStore.ensure(paper.root, sourceHash);
+    if (!saved) return { status: 'unsupported' };
+    return { status: 'ready', evidence: saved.evidence, learn: saved.learn, notice: saved.notice,
+      source: allowPath(paper.source), state: learningStore.loadState(paper.root, sourceHash) };
+  });
+  ipcMain.handle('learning:save-state', (_e, rawPath, state) => { saveLearningState(rawPath, state); return { ok: true }; });
+  ipcMain.on('learning:flush-state', (e, rawPath, state) => {
+    try { saveLearningState(rawPath, state); e.returnValue = true; } catch { e.returnValue = false; }
   });
 
   // 요약 캐시. 마커와 같은 규율 — save는 미허용 경로면 throw로 명확히 거부하고,
@@ -1709,7 +1839,7 @@ function registerOpenInNewWindow(createWindow) {
 // 앱 종료 시 호출 — detached로 띄운 transpaper·요약 CLI(및 그 자식 agy/claude)가 살아남지 않도록.
 // 요약도 여기서 함께 정리한다: 같은 detached 관용구라 빠뜨리면 앱을 꺼도 프로세스가 남는다.
 function cancelTranslation() {
-  jobs.cancelAll(); summaryJobs.cancelAll(); memoJobs.cancelAll();
+  jobs.cancelAll(); translations.cancelAll(); summaryJobs.cancelAll(); memoJobs.cancelAll();
   for (const entry of explanationJobs.values()) entry.job.cancel();
   chat?.cancelAll();
   localModel.stop();

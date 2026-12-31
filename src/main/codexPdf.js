@@ -11,7 +11,20 @@ const PROMPT = 'source.pdf 원본 PDF를 원본과 동일한 형태로 유지하
   '타이포그래피는 원문의 실제 서식을 기준으로 삼으세요. source-typography.json이 있으면 원문 쪽별 본문 크기와 제목·강조 구절 목록을 참고하세요. 섹션과 하위 섹션의 제목 크기/본문 크기 비율을 보존하고 긴 제목은 줄바꿈하세요. 문단의 짧은 표제와 문장 중간에 굵게 찍힌 번역어·약어에 보통 글자와 한눈에 구분되는 실제 Bold 서체(보통 400, 굵게 700 이상)를 적용하세요. 원문이 문단 앞 표제 뒤에 한 글자 폭 정도 띄웠으면 번역문에서도 그 간격을 보존하고, 본문 안에서는 조사와 붙는 원래 띄어쓰기를 유지하세요. 같은 용어라도 원문에서 보통 굵기로 나온 다른 위치, 조사, 구두점, 뒤따르는 본문에는 그 강조를 번지게 하지 마세요. ' +
   'typography.json에 쪽별 대응 목록을 작성하세요. 각 원소의 page는 1부터, role은 heading 또는 emphasis, source와 translation은 양 PDF에서 실제 찍힌 문자열입니다. 같은 구절이 한 쪽에 반복되면 sourceOccurrence와 translationOccurrence에 1부터 순번을 기록하세요. ' +
   '링크의 목적지를 보존하고 클릭 영역을 실제 번역된 인용·참조 글자 위에 줄별로 배치하세요. link-anchors.json에도 원문의 각 텍스트 링크에 대응하는 {page,link,text,occurrence} 배열을 남기세요. page와 페이지 내 링크 순번 link는 1부터, text는 화면에 인쇄된 정확한 번역 문구, occurrence는 같은 문구가 반복될 때의 순번입니다. ' +
-  '원문과 번역문 사이에서 하이라이트를 동기화할 수 있도록 sentence-pairs.json을 작성하세요. 배열 원소는 {sourcePage,source,translationPage,translation}이고 페이지는 1부터, 두 문자열은 각 PDF에서 실제로 읽히는 문장 그대로입니다. 문장 내용이 같은 페이지에서 반복될 때는 sourceOccurrence 또는 translationOccurrence에 1부터 순번을 기록하세요. 본문의 모든 문장을 담고 합치거나 분리한 문장은 의미가 대응되는 구절 단위로 묶으세요. 페이지를 넘어간 문장은 각 쪽에서 확인 가능한 대응 구절로 나누세요.';
+  '원문과 번역문 사이에서 하이라이트를 동기화할 수 있도록 sentence-pairs.json을 작성하세요. 배열 원소는 {sourcePage,source,translationPage,translation}이고 페이지는 1부터, 두 문자열은 각 PDF에서 실제로 읽히는 문장 그대로입니다. 문장 내용이 같은 페이지에서 반복될 때는 sourceOccurrence 또는 translationOccurrence에 1부터 순번을 기록하세요. 본문의 모든 문장을 담고 합치거나 분리한 문장은 의미가 대응되는 구절 단위로 묶으세요. 페이지를 넘어간 문장은 각 쪽에서 확인 가능한 대응 구절로 나누세요. ' +
+  '진행 상황을 알 수 있도록, 한 쪽의 번역문을 모두 완성할 때마다 translation-progress.json을 {"completedPages":[1,2]} 형식으로 갱신하세요. 지금까지 실제로 끝낸 쪽 번호(1부터)를 모두 누적해 적고, 시작만 했거나 아직 끝나지 않은 쪽은 적지 마세요. 여러 쪽을 한꺼번에 끝냈다면 그때 함께 적으세요.';
+const PROGRESS_FILE = 'translation-progress.json';
+// Codex가 끝냈다고 적은 서로 다른 쪽의 수. 없거나 쓰는 중이거나 형식이 다르면 null — 쪽수를 짐작하지 않는다.
+function completedPages(work) {
+  try {
+    const file = path.join(work, PROGRESS_FILE);
+    const stat = fs.lstatSync(file);
+    if (!stat.isFile() || stat.size > 256 * 1024) return null;
+    const pages = JSON.parse(fs.readFileSync(file, 'utf8'))?.completedPages;
+    if (!Array.isArray(pages) || pages.some(page => !Number.isSafeInteger(page) || page < 1)) return null;
+    return new Set(pages).size;
+  } catch { return null; }
+}
 function readSidecar(work, name) {
   const file = path.join(work, name);
   try {
@@ -22,8 +35,16 @@ function readSidecar(work, name) {
   } catch { return []; }
 }
 
-function translatePdf(input, { output, env = process.env, translateSettings = {}, timeoutMs = 30 * 60 * 1000, killGraceMs = 3000 } = {}) {
-  let work, child, timer, killTimer, stopped = '', tail = '';
+function translatePdf(input, { output, env = process.env, translateSettings = {}, onProgress, timeoutMs = 30 * 60 * 1000, killGraceMs = 3000, pollMs = 1000 } = {}) {
+  let work, child, timer, killTimer, pollTimer, reported = 0, stopped = '', tail = '';
+  // 진행 표시는 결과에 영향을 주지 않는다 — 읽기든 알림이든 실패하면 조용히 넘어간다.
+  function pollProgress() {
+    if (stopped) return;
+    const done = completedPages(work);
+    if (done === null || done <= reported) return;
+    reported = done;
+    try { onProgress?.({ done }); } catch {}
+  }
   const inventoryController = new AbortController();
   const cancel = () => stop('번역이 취소되었습니다.');
   function stop(reason) {
@@ -63,6 +84,8 @@ function translatePdf(input, { output, env = process.env, translateSettings = {}
         child.stdout.on('data', collect); child.stderr.on('data', collect);
         child.stdin.on('error', () => {}); child.stdin.end(PROMPT);
         timer = setTimeout(() => stop('Codex PDF 번역 시간이 초과되었습니다.'), timeoutMs);
+        pollTimer = setInterval(pollProgress, pollMs);
+        pollTimer.unref();
         child.on('error', reject);
         child.on('close', code => {
           if (stopped) {
@@ -70,7 +93,7 @@ function translatePdf(input, { output, env = process.env, translateSettings = {}
             reject(new Error(stopped));
           }
           else if (code !== 0) reject(new Error(`Codex PDF 번역 실패 (exit ${code})\n${tail.slice(-1800)}`));
-          else resolve();
+          else { pollProgress(); resolve(); } // 마지막 확인 뒤에 적고 끝난 쪽도 반영한다
         });
       });
       const result = path.join(work, 'translated.pdf');
@@ -85,10 +108,10 @@ function translatePdf(input, { output, env = process.env, translateSettings = {}
       finally { fs.rmSync(staging, { force: true }); }
       return { output, partial: false, pages: 0, linkHints: readSidecar(work, 'link-anchors.json'), sentencePairs: readSidecar(work, 'sentence-pairs.json'), typography: readSidecar(work, 'typography.json') };
     } finally {
-      clearTimeout(timer); clearTimeout(killTimer);
+      clearTimeout(timer); clearTimeout(killTimer); clearInterval(pollTimer);
       fs.rmSync(work, { recursive: true, force: true });
     }
   })();
   return { promise, cancel, get output() { return output; } };
 }
-module.exports = { translatePdf, DEFAULT_MODEL, PROMPT };
+module.exports = { translatePdf, completedPages, PROGRESS_FILE, DEFAULT_MODEL, PROMPT };

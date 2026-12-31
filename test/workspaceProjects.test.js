@@ -154,7 +154,7 @@ test('details는 이 논문의 보관 폴더 항목만 한국어 이름으로 �
   assert.deepEqual(byLabel['원본 PDF'], { label: '원본 PDF', name: 'lecture01 intro.pdf', path: paper.source, missing: false });
   assert.equal(byLabel['번역 PDF'].path, paper.translation);
   assert.equal(byLabel['번역 PDF'].missing, true);
-  for (const label of ['프로젝트 정보', '메모', '원본 마커', '원본 요약', '해설']) assert.equal(byLabel[label].missing, false, label);
+  for (const label of ['프로젝트 정보', '메모', '원본 마커', '원본 요약', '이전 웹 설명']) assert.equal(byLabel[label].missing, false, label);
   assert.equal(byLabel['기타 파일'].path, path.join(base, 'ai', 'abstract.md'));
   assert.equal(byLabel['해석'], undefined);
   assert.ok(info.files.every(file => file.path.startsWith(base + path.sep)));

@@ -635,7 +635,7 @@ def translate_pdf(source, output):
             translated += added
             failed += skipped
             affected_pages += bool(skipped)
-            report(done=number)
+            report(done=number, total=len(document))
         if not translated:
             if failed:
                 raise RuntimeError("번역문이나 수식을 원문 페이지에 안전하게 배치할 수 없었습니다.")

@@ -113,7 +113,7 @@ function copyTree(source, destination, depth = 0) {
   if (depth > MAX_TREE_DEPTH) throw new Error('논문 자료 폴더가 너무 깊습니다.');
   fs.mkdirSync(destination);
   for (const name of fs.readdirSync(source).sort()) {
-    if (name.endsWith('.tmp') || name === '.DS_Store' || name.startsWith('.work-')) continue; // .work-: 만들다 만 해설 작업 폴더
+    if (name.endsWith('.tmp') || name === '.DS_Store' || name.startsWith('.work-') || name.startsWith('.units-')) continue; // .work-·.units-: 만들다 만 작업 폴더
     const from = path.join(source, name);
     const stat = lstat(from);
     if (stat?.isDirectory()) copyTree(from, path.join(destination, name), depth + 1);

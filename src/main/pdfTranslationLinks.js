@@ -11,9 +11,9 @@ const pending = new Map();
 const { loadFile: loadMarkers } = require('./markerStore');
 const version = 3;
 
-async function runPdfTool(name, args, signal) {
+async function runPdfTool(name, args, signal, timeout = 180000) {
   const result = await exec(process.env.WCOMPARE_PYTHON || '/usr/bin/python3', [path.join(scripts, name), ...args], {
-    signal, timeout: 180000, maxBuffer: 12 * 1024 * 1024, env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' },
+    signal, timeout, maxBuffer: 12 * 1024 * 1024, env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' },
   });
   return JSON.parse(result.stdout);
 }
@@ -115,4 +115,4 @@ async function ensureStoredLinks(paper) {
   return run;
 }
 
-module.exports = { runPdfTool, supported, writeJson, readJson, repairFile, saveReport, ensureStoredLinks };
+module.exports = { runPdfTool, supported, writeJson, readJson, repairFile, saveReport, ensureStoredLinks, reportPath };

@@ -26,7 +26,7 @@ function runWorker(connection, input, output, { signal, onProgress }) {
         const message = JSON.parse(line);
         if (message.result) result = message.result;
         else if (message.error) failure = message.error;
-        else if (Number.isInteger(message.done)) onProgress?.({ done: message.done });
+        else if (Number.isInteger(message.done)) onProgress?.({ done: message.done, ...(Number.isInteger(message.total) && { total: message.total }) });
       } catch { /* stdout is reserved for progress and the worker result. */ }
     });
     child.on('error', error => { failure = error.message; });

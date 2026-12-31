@@ -2,7 +2,7 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs'), os = require('node:os'), path = require('node:path');
 const { translate } = require('../src/main/transpaper');
-const { translatePdf } = require('../src/main/codexPdf');
+const { translatePdf, completedPages, PROGRESS_FILE, PROMPT } = require('../src/main/codexPdf');
 const { makePdf } = require('./helpers/makePdf');
 function setup(mode='ok') {
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'wc-direct-test-'));
@@ -27,6 +27,34 @@ for(const mode of ['error','missing','bad','copy'])test(`Codex ${mode}: preserve
   assert.equal(fs.readFileSync(s.output,'utf8'),'existing result');
   const log=JSON.parse(fs.readFileSync(s.env.LOG));assert.ok(!fs.existsSync(log.cwd));
  }finally{fs.rmSync(s.dir,{recursive:true,force:true});}
+});
+test('completed page reports are counted once each and malformed reports are ignored',t=>{
+ const dir=fs.mkdtempSync(path.join(os.tmpdir(),'wc-codex-progress-'));t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+ const file=path.join(dir,PROGRESS_FILE);
+ assert.ok(PROMPT.includes(PROGRESS_FILE));
+ assert.equal(completedPages(dir),null);
+ for(const [text,want] of [['{"completedPages":[3,1,3]}',2],['{"completedPages":[]}',0],['{"completedPages":[1,',null],['{"completedPages":5}',null],['{"completedPages":[0]}',null],['{"completedPages":["1"]}',null],['null',null]]){
+  fs.writeFileSync(file,text);assert.equal(completedPages(dir),want,text);
+ }
+});
+test('Codex progress is forwarded only as it grows, and a failing listener does not affect the result',async()=>{
+ const s=setup();try{
+  fs.writeFileSync(s.env.WCOMPARE_CODEX,`#!${process.execPath}\nconst fs=require('fs');const put=p=>fs.writeFileSync('${PROGRESS_FILE}',JSON.stringify({completedPages:p}));process.stdin.resume();process.stdin.on('end',()=>{put([1]);setTimeout(()=>put([1,1]),200);setTimeout(()=>put([1,2,3]),400);setTimeout(()=>fs.writeFileSync('translated.pdf',Buffer.from(process.env.RESULT,'base64')),700);});`,{mode:0o755});
+  const seen=[];
+  const result=await translatePdf(s.input,{output:s.output,env:s.env,pollMs:20,onProgress:d=>{seen.push(d.done);throw new Error('listener');}}).promise;
+  assert.deepEqual(seen,[1,3]);assert.equal(result.output,s.output);
+ }finally{fs.rmSync(s.dir,{recursive:true,force:true});}
+});
+test('the last Codex report is read once on normal exit, but not after a failure',async()=>{
+ for(const code of [0,1]){
+ const s=setup();try{
+  fs.writeFileSync(s.env.WCOMPARE_CODEX,`#!${process.execPath}\nconst fs=require('fs');process.stdin.resume();process.stdin.on('end',()=>{fs.writeFileSync('translated.pdf',Buffer.from(process.env.RESULT,'base64'));fs.writeFileSync('${PROGRESS_FILE}',JSON.stringify({completedPages:[1,2]}));process.exitCode=${code};});`,{mode:0o755});
+  const seen=[];
+  const job=translatePdf(s.input,{output:s.output,env:s.env,pollMs:60000,onProgress:d=>seen.push(d.done)});
+  if(code)await assert.rejects(job.promise);else await job.promise;
+  assert.deepEqual(seen,code?[]:[2]);
+ }finally{fs.rmSync(s.dir,{recursive:true,force:true});}
+ }
 });
 test('cancel and timeout stop Codex and preserve the existing result',async()=>{
  for(const cancel of [true,false]){
